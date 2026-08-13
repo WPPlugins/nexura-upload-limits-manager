@@ -3,7 +3,7 @@
  * Plugin Name:       Nexura Upload Limits Manager – Increase Maximum Upload File Size
  * Plugin URI:        https://wordpress.org/plugins/nexura-upload-limits-manager
  * Description:       Easily increase the maximum upload file size, PHP memory limit, and execution time in WordPress. Supports role-based upload limits and storage analytics dashboard.
- * Version:           1.0.1
+ * Version:           1.0.2
  * Author:            Nexura Security
  * Author URI:        https://nexurasecurity.com/
  * License:           GPLv2 or later
@@ -12,7 +12,7 @@
  * Domain Path:       /languages
  * Requires at least: 5.6
  * Requires PHP:      7.4
- * Tested up to:      7.0
+ * Tested up to:      7.1
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -20,7 +20,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define Plugin Constants
-define( 'NEXURA_UPLOAD_MANAGER_VERSION', '1.0.1' );
+define( 'NEXURA_UPLOAD_MANAGER_VERSION', '1.0.2' );
 define( 'NEXURA_UPLOAD_MANAGER_FILE', __FILE__ );
 define( 'NEXURA_UPLOAD_MANAGER_DIR', plugin_dir_path( __FILE__ ) );
 define( 'NEXURA_UPLOAD_MANAGER_URL', plugin_dir_url( __FILE__ ) );

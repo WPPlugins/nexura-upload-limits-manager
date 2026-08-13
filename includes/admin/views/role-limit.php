@@ -21,7 +21,6 @@ $nexura_size_options = array(
 );
 ?>
 <h2 style="margin-top:0;"><?php esc_html_e( 'Role-Based Upload Limits', 'nexura-upload-limits-manager' ); ?></h2>
-<p style="color: #646970;"><?php echo wp_kses_post( __( 'Upgrade to Pro to set individual user disk limit. <a href="#" style="text-decoration: none;">Learn More</a>', 'nexura-upload-limits-manager' ) ); ?></p>
 
 <form method="post" action="">
 	<?php wp_nonce_field( 'nexura_upload_roles_nonce' ); ?>
@@ -38,7 +37,7 @@ $nexura_size_options = array(
 				$nexura_current_limit = isset( $nexura_role_limits[ $nexura_role_key ] ) ? $nexura_role_limits[ $nexura_role_key ] : 'Default';
 			?>
 			<tr>
-				<td><?php echo esc_html( translate_user_role( $nexura_role_key ) ); ?></td>
+				<td><?php echo esc_html( $nexura_role_key ); ?></td>
 				<td><?php echo esc_html( translate_user_role( $nexura_role_info['name'] ) ); ?></td>
 				<td>
 					<select name="role_limit_<?php echo esc_attr( $nexura_role_key ); ?>" style="width: 150px;">

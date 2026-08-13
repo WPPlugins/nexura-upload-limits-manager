@@ -1,9 +1,9 @@
 === Nexura Upload Limits Manager – Increase Maximum Upload File Size ===
 Contributors: prokashsarker2026, nexurasecurity
-Tags: upload limit, max upload size, file upload, php memory limit, execution time
+Tags: upload limit, max upload size, file upload, memory limit, execution time
 Requires at least: 5.6
-Tested up to: 7.0
-Stable tag: 1.0.1
+Tested up to: 7.1
+Stable tag: 1.0.2
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -12,9 +12,11 @@ Increase WordPress upload file size, PHP memory limit & execution time. Role-bas
 
 == Description ==
 
-**Nexura Upload Limits Manager – Increase Maximum Upload File Size** is the ultimate lightweight utility plugin that enables website administrators to easily bypass default server upload restrictions. Increase your WordPress **maximum file upload size**, **PHP memory limit**, and **maximum execution time** directly from your admin dashboard — without touching complex server configuration files manually.
+**Nexura Upload Limits Manager – Increase Maximum Upload File Size** is the ultimate lightweight utility plugin that enables website administrators to easily bypass default server upload restrictions. If you are struggling with errors like "upload_max_filesize exceeded", "Allowed memory size exhausted", or "Maximum execution time exceeded", this plugin is your one-click solution. 
 
-Whether you are uploading large media files, HD videos, Elementor template kits, WooCommerce product CSVs, All-in-One WP Migration backups, zip archives, themes, or plugins, this plugin automatically optimizes your `.htaccess`, `.user.ini`, and `php.ini` directives to ensure smooth, error-free uploads every time.
+Increase your WordPress **maximum file upload size**, **PHP memory limit**, and **maximum execution time** directly from your admin dashboard — without touching complex server configuration files manually.
+
+Whether you are uploading large media files, HD videos, Elementor template kits, WooCommerce product CSVs, All-in-One WP Migration backups, zip archives, themes, or plugins, this plugin automatically optimizes your `upload_max_filesize`, `post_max_size`, `memory_limit`, and `max_execution_time` directives in your `.htaccess`, `.user.ini`, and `php.ini` files to ensure smooth, error-free uploads every time.
 
 > 💡 **Perfect for:** bloggers, photographers, developers, WooCommerce store owners, LMS site admins, and anyone who regularly uploads large files to WordPress.
 
@@ -30,7 +32,7 @@ Whether you are uploading large media files, HD videos, Elementor template kits,
 * **Server Health & Directive Audit:** Instantly review live server PHP configurations including `upload_max_filesize`, `post_max_size`, `memory_limit`, and `max_execution_time`.
 * **Multi-Method PHP Override:** Intelligently applies limits via `.htaccess`, `.user.ini`, `php.ini`, and PHP runtime filters — maximizing compatibility across all hosting environments.
 * **100% Lightweight & Secure:** Zero bloat, no external HTTP calls, fast admin execution, and fully compliant with WordPress coding and security standards.
-* **WordPress 7.0.2 Compatible:** Tested and verified on the latest WordPress releases for rock-solid reliability.
+* **WordPress 7.1 Compatible:** Tested and verified on the latest WordPress releases for rock-solid reliability.
 
 ---
 
@@ -100,8 +102,16 @@ When the plugin is uninstalled, it cleanly removes all custom entries it added t
 
 == Changelog ==
 
+= 1.0.2 =
+* Fix: Prevented 500 Internal Server Error when writing to `.htaccess` on non-Apache PHP handlers (e.g., Nginx, PHP-FPM, CGI).
+* Fix: Role-based upload limits now properly apply the maximum allowed limit for users with multiple roles.
+* Fix: Resolved incorrect role slug translation logic in the admin UI table.
+* Enhancement: Added admin notices to gracefully handle and warn users when `.htaccess` or `.user.ini` lacks write permissions.
+* Enhancement: Refactored bulk media sync queries in Activity Logger to fully comply with WordPress database preparation standards.
+* Compatibility: Verified full compatibility with WordPress 7.1.
+
 = 1.0.1 =
-* Confirmed full compatibility with WordPress 7.0.2.
+* Confirmed full compatibility with WordPress 7.0.
 * Expanded SEO metadata, tags, and description for improved WordPress.org discoverability.
 * Enriched FAQ section with hosting-specific guidance and GDPR compliance notes.
 * Rebranded plugin name and slug for WordPress.org repository compliance.

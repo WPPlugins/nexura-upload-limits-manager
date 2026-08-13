@@ -37,9 +37,13 @@ class Nexura_Upload_Manager_Limits {
 			update_option( 'nexura_max_execution_time', $exec_time );
 			update_option( 'nexura_memory_limit', $memory_limit );
 
-			self::write_server_config( $global_limit, $exec_time, $memory_limit );
+			$config_success = self::write_server_config( $global_limit, $exec_time, $memory_limit );
 
-			add_settings_error( 'nexura_upload_messages', 'nexura_upload_message', __( 'Global settings saved and server configuration updated.', 'nexura-upload-limits-manager' ), 'updated' );
+			if ( $config_success ) {
+				add_settings_error( 'nexura_upload_messages', 'nexura_upload_message', __( 'Global settings saved and server configuration updated.', 'nexura-upload-limits-manager' ), 'updated' );
+			} else {
+				add_settings_error( 'nexura_upload_messages', 'nexura_upload_message_error', __( 'Global settings saved, but server configuration files (.htaccess / .user.ini) are not writable. Please update them manually.', 'nexura-upload-limits-manager' ), 'error' );
+			}
 		}
 
 		if ( isset( $_POST['nexura_upload_save_roles'] ) && check_admin_referer( 'nexura_upload_roles_nonce' ) ) {
@@ -65,11 +69,21 @@ class Nexura_Upload_Manager_Limits {
 		if ( is_user_logged_in() ) {
 			$user = wp_get_current_user();
 			$role_limits = get_option( 'nexura_role_upload_limits', array() );
+			$max_limit_bytes = 0;
+			$has_role_limit = false;
 			
 			foreach ( (array) $user->roles as $role ) {
 				if ( ! empty( $role_limits[ $role ] ) && $role_limits[ $role ] !== 'Default' ) {
-					return wp_convert_hr_to_bytes( $role_limits[ $role ] );
+					$limit_bytes = wp_convert_hr_to_bytes( $role_limits[ $role ] );
+					if ( $limit_bytes > $max_limit_bytes ) {
+						$max_limit_bytes = $limit_bytes;
+					}
+					$has_role_limit = true;
 				}
+			}
+
+			if ( $has_role_limit ) {
+				return $max_limit_bytes;
 			}
 		}
 
@@ -91,36 +105,46 @@ class Nexura_Upload_Manager_Limits {
 		global $wp_filesystem;
 
 		if ( ! $wp_filesystem ) {
-			return;
+			return false;
 		}
 
 		$home_path = get_home_path();
+		$success = true;
 
 		// Clean invalid values
 		$is_valid_upload = ! empty( $upload_limit ) && $upload_limit !== 'Default';
 		$is_valid_memory = ! empty( $memory_limit ) && $memory_limit !== 'Default';
 
-		// .htaccess (Apache)
-		$htaccess_file = $home_path . '.htaccess';
-		$htaccess_rules = "\n# BEGIN Nexura Upload Manager\n";
-		if ( $is_valid_upload ) {
-			$htaccess_rules .= "php_value upload_max_filesize {$upload_limit}\n";
-			$htaccess_rules .= "php_value post_max_size {$upload_limit}\n";
-		}
-		if ( $exec_time > 0 ) {
-			$htaccess_rules .= "php_value max_execution_time {$exec_time}\n";
-			$htaccess_rules .= "php_value max_input_time {$exec_time}\n";
-		}
-		if ( $is_valid_memory ) {
-			$htaccess_rules .= "php_value memory_limit {$memory_limit}\n";
-		}
-		$htaccess_rules .= "# END Nexura Upload Manager\n";
+		// Check if PHP is running as an Apache module (otherwise php_value in .htaccess causes 500 Error)
+		$is_apache_mod = ( strpos( php_sapi_name(), 'apache' ) !== false );
 
-		if ( $wp_filesystem->exists( $htaccess_file ) && $wp_filesystem->is_writable( $htaccess_file ) ) {
-			$content = $wp_filesystem->get_contents( $htaccess_file );
-			// Remove old rules
-			$content = preg_replace( '/# BEGIN Nexura Upload Manager.*?# END Nexura Upload Manager/s', '', $content );
-			$wp_filesystem->put_contents( $htaccess_file, rtrim( $content ) . $htaccess_rules );
+		if ( $is_apache_mod ) {
+			// .htaccess (Apache)
+			$htaccess_file = $home_path . '.htaccess';
+			$htaccess_rules = "\n# BEGIN Nexura Upload Manager\n";
+			if ( $is_valid_upload ) {
+				$htaccess_rules .= "php_value upload_max_filesize {$upload_limit}\n";
+				$htaccess_rules .= "php_value post_max_size {$upload_limit}\n";
+			}
+			if ( $exec_time > 0 ) {
+				$htaccess_rules .= "php_value max_execution_time {$exec_time}\n";
+				$htaccess_rules .= "php_value max_input_time {$exec_time}\n";
+			}
+			if ( $is_valid_memory ) {
+				$htaccess_rules .= "php_value memory_limit {$memory_limit}\n";
+			}
+			$htaccess_rules .= "# END Nexura Upload Manager\n";
+
+			if ( $wp_filesystem->exists( $htaccess_file ) ) {
+				if ( $wp_filesystem->is_writable( $htaccess_file ) ) {
+					$content = $wp_filesystem->get_contents( $htaccess_file );
+					// Remove old rules
+					$content = preg_replace( '/# BEGIN Nexura Upload Manager.*?# END Nexura Upload Manager/s', '', $content );
+					$wp_filesystem->put_contents( $htaccess_file, rtrim( $content ) . $htaccess_rules );
+				} else {
+					$success = false;
+				}
+			}
 		}
 
 		// .user.ini (Nginx/LiteSpeed/CGI)
@@ -139,15 +163,21 @@ class Nexura_Upload_Manager_Limits {
 		}
 		$user_ini_rules .= "; END Nexura Upload Manager\n";
 
-		if ( $wp_filesystem->is_writable( $home_path ) ) {
-			if ( $wp_filesystem->exists( $user_ini_file ) ) {
+		if ( $wp_filesystem->exists( $user_ini_file ) ) {
+			if ( $wp_filesystem->is_writable( $user_ini_file ) ) {
 				$content = $wp_filesystem->get_contents( $user_ini_file );
 				$content = preg_replace( '/; BEGIN Nexura Upload Manager.*?; END Nexura Upload Manager/s', '', $content );
 				$wp_filesystem->put_contents( $user_ini_file, rtrim( $content ) . $user_ini_rules );
 			} else {
-				$wp_filesystem->put_contents( $user_ini_file, ltrim( $user_ini_rules ) );
+				$success = false;
 			}
+		} elseif ( $wp_filesystem->is_writable( $home_path ) ) {
+			$wp_filesystem->put_contents( $user_ini_file, ltrim( $user_ini_rules ) );
+		} else {
+			$success = false;
 		}
+
+		return $success;
 	}
 
 	/**

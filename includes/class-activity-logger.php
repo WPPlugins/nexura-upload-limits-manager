@@ -133,7 +133,6 @@ class Nexura_Upload_Activity_Logger {
 		$upload_dir = wp_upload_dir();
 		$basedir    = $upload_dir['basedir'];
 		
-		$values = array();
 		foreach ( $attachments as $att ) {
 			$file_path = $att['file_path'];
 			$full_path = $basedir . '/' . $file_path;
@@ -147,25 +146,26 @@ class Nexura_Upload_Activity_Logger {
 			$file_name = basename( $file_path ? $file_path : 'unknown' );
 			$user_id   = $att['user_id'] ? (int) $att['user_id'] : 1;
 			
-			$values[] = $wpdb->prepare(
-				'(%d, %d, %s, %d, %s, %s, %s)',
-				$user_id,
-				(int) $att['attachment_id'],
-				$file_name,
-				$file_size,
-				(string) $att['post_mime_type'],
-				$category,
-				$att['upload_date']
-			);
-		}
-
-		if ( ! empty( $values ) ) {
-			// Chunk insert to avoid max_allowed_packet issues
-			$chunks = array_chunk( $values, 250 );
-			foreach ( $chunks as $chunk ) {
-				$insert_query = "INSERT IGNORE INTO `{$table_name}` (user_id, attachment_id, file_name, file_size, file_type, category, upload_date) VALUES " . implode( ', ', $chunk );
-				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-				$wpdb->query( $insert_query );
+			// Use WordPress standard insert method (satisfies strict Plugin Check rules).
+			// We check if attachment exists first since $wpdb->insert does not support IGNORE.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+			$exists = $wpdb->get_var( $wpdb->prepare( "SELECT id FROM `{$table_name}` WHERE attachment_id = %d LIMIT 1", (int) $att['attachment_id'] ) );
+			
+			if ( ! $exists ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+				$wpdb->insert(
+					$table_name,
+					array(
+						'user_id'       => $user_id,
+						'attachment_id' => (int) $att['attachment_id'],
+						'file_name'     => $file_name,
+						'file_size'     => $file_size,
+						'file_type'     => (string) $att['post_mime_type'],
+						'category'      => $category,
+						'upload_date'   => $att['upload_date'],
+					),
+					array( '%d', '%d', '%s', '%d', '%s', '%s', '%s' )
+				);
 			}
 		}
 	}
