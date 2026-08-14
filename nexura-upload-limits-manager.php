@@ -2,8 +2,8 @@
 /**
  * Plugin Name:       Nexura Upload Limits Manager – Increase Maximum Upload File Size
  * Plugin URI:        https://wordpress.org/plugins/nexura-upload-limits-manager
- * Description:       Easily increase the maximum upload file size, PHP memory limit, and execution time in WordPress. Supports role-based upload limits and storage analytics dashboard.
- * Version:           1.0.2
+ * Description:       Easily increase maximum upload file size, PHP memory limit & execution time. Features role/user upload quotas and storage analytics.
+ * Version:           1.0.3
  * Author:            Nexura Security
  * Author URI:        https://nexurasecurity.com/
  * License:           GPLv2 or later
@@ -20,7 +20,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define Plugin Constants
-define( 'NEXURA_UPLOAD_MANAGER_VERSION', '1.0.2' );
+define( 'NEXURA_UPLOAD_MANAGER_VERSION', '1.0.3' );
 define( 'NEXURA_UPLOAD_MANAGER_FILE', __FILE__ );
 define( 'NEXURA_UPLOAD_MANAGER_DIR', plugin_dir_path( __FILE__ ) );
 define( 'NEXURA_UPLOAD_MANAGER_URL', plugin_dir_url( __FILE__ ) );
@@ -60,6 +60,7 @@ class Nexura_Upload_Manager {
 		require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-server-status.php';
 		require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-upload-limits.php';
 		require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-activity-logger.php';
+		require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-chunked-upload.php';
 		
 		if ( is_admin() ) {
 			require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/admin/class-admin-menu.php';
@@ -72,6 +73,12 @@ class Nexura_Upload_Manager {
 	private function init_hooks() {
 		register_activation_hook( NEXURA_UPLOAD_MANAGER_FILE, array( $this, 'activate' ) );
 		register_deactivation_hook( NEXURA_UPLOAD_MANAGER_FILE, array( $this, 'deactivate' ) );
+		add_action( 'nexura_daily_disk_check', array( 'Nexura_Upload_Manager_Limits', 'check_disk_space' ) );
+		// Run DB migration check directly since we are already inside plugins_loaded
+		$this->maybe_upgrade();
+		
+		// Initialize Large File Chunking Engine
+		Nexura_Chunked_Upload::init();
 	}
 
 	/**
@@ -82,6 +89,10 @@ class Nexura_Upload_Manager {
 	public function activate() {
 		// Initialize the DB schema for activity logs
 		Nexura_Upload_Activity_Logger::create_tables();
+		update_option( 'nexura_db_version', NEXURA_UPLOAD_MANAGER_VERSION );
+		if ( ! wp_next_scheduled( 'nexura_daily_disk_check' ) ) {
+			wp_schedule_event( time(), 'daily', 'nexura_daily_disk_check' );
+		}
 	}
 
 	/**
@@ -92,6 +103,27 @@ class Nexura_Upload_Manager {
 	 */
 	public function deactivate() {
 		Nexura_Upload_Manager_Limits::remove_server_config();
+		$timestamp = wp_next_scheduled( 'nexura_daily_disk_check' );
+		if ( $timestamp ) {
+			wp_unschedule_event( $timestamp, 'nexura_daily_disk_check' );
+		}
+		
+		$chunk_cleanup_timestamp = wp_next_scheduled( 'nexura_chunk_cleanup_event' );
+		if ( $chunk_cleanup_timestamp ) {
+			wp_unschedule_event( $chunk_cleanup_timestamp, 'nexura_chunk_cleanup_event' );
+		}
+	}
+
+	/**
+	 * Check and run database migrations.
+	 */
+	public function maybe_upgrade() {
+		$current_db_version = get_option( 'nexura_db_version', '1.0.0' );
+		if ( version_compare( $current_db_version, NEXURA_UPLOAD_MANAGER_VERSION, '<' ) ) {
+			require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-activity-logger.php';
+			Nexura_Upload_Activity_Logger::create_tables();
+			update_option( 'nexura_db_version', NEXURA_UPLOAD_MANAGER_VERSION );
+		}
 	}
 }
 

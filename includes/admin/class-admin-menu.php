@@ -16,6 +16,8 @@ class Nexura_Upload_Manager_Admin {
 		add_action( 'admin_menu', array( $this, 'register_menu' ) );
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_assets' ) );
 		add_action( 'wp_ajax_nexura_install_security', array( $this, 'ajax_install_security' ) );
+		add_action( 'wp_ajax_nexura_save_user_quota', array( $this, 'ajax_save_user_quota' ) );
+		add_action( 'wp_dashboard_setup', array( $this, 'register_dashboard_widget' ) );
 	}
 
 
@@ -67,7 +69,8 @@ class Nexura_Upload_Manager_Admin {
 		}
 
 		wp_enqueue_script( 'chart-js', NEXURA_UPLOAD_MANAGER_URL . 'assets/js/chart.min.js', array(), '4.4.0', true );
-		wp_enqueue_style( 'nexura-upload-admin', NEXURA_UPLOAD_MANAGER_URL . 'assets/css/admin.css', array(), NEXURA_UPLOAD_MANAGER_VERSION );
+		$css_ver = filemtime( NEXURA_UPLOAD_MANAGER_DIR . 'assets/css/admin.css' );
+		wp_enqueue_style( 'nexura-upload-admin', NEXURA_UPLOAD_MANAGER_URL . 'assets/css/admin.css', array(), $css_ver );
 
 		$stats = Nexura_Upload_Activity_Logger::get_storage_stats();
 
@@ -85,10 +88,68 @@ class Nexura_Upload_Manager_Admin {
 			$admin_vars['chart_colors'][]     = $data['color'];
 		}
 
-		wp_enqueue_script( 'nexura-upload-admin-js', NEXURA_UPLOAD_MANAGER_URL . 'assets/js/admin.js', array( 'jquery' ), NEXURA_UPLOAD_MANAGER_VERSION, true );
+		$js_ver = filemtime( NEXURA_UPLOAD_MANAGER_DIR . 'assets/js/admin.js' );
+		wp_enqueue_script( 'nexura-upload-admin-js', NEXURA_UPLOAD_MANAGER_URL . 'assets/js/admin.js', array( 'jquery' ), $js_ver, true );
 		wp_localize_script( 'nexura-upload-admin-js', 'nexura_admin_vars', $admin_vars );
 	}
 
+	/**
+	 * Register Dashboard Widget for User Storage.
+	 */
+	public function register_dashboard_widget() {
+		wp_add_dashboard_widget(
+			'nexura_user_storage_widget',
+			__( 'My Storage Quota', 'nexura-upload-limits-manager' ),
+			array( $this, 'render_dashboard_widget' )
+		);
+	}
+
+	/**
+	 * Render Dashboard Widget.
+	 */
+	public function render_dashboard_widget() {
+		$user = wp_get_current_user();
+		$role_quotas = get_option( 'nexura_role_storage_quotas', array() );
+		$max_quota_bytes = 0;
+		$quota_display = 'Unlimited';
+		$has_quota = false;
+
+		foreach ( (array) $user->roles as $role ) {
+			if ( ! empty( $role_quotas[ $role ] ) && $role_quotas[ $role ] !== 'Unlimited' ) {
+				$quota_bytes = wp_convert_hr_to_bytes( $role_quotas[ $role ] );
+				if ( $quota_bytes > $max_quota_bytes ) {
+					$max_quota_bytes = $quota_bytes;
+					$quota_display = $role_quotas[ $role ];
+				}
+				$has_quota = true;
+			}
+		}
+
+		if ( ! $has_quota ) {
+			echo '<p>' . esc_html__( 'You have unlimited storage quota.', 'nexura-upload-limits-manager' ) . '</p>';
+			return;
+		}
+
+		$current_usage = Nexura_Upload_Activity_Logger::get_user_storage_usage( $user->ID );
+		
+		$percentage = 0;
+		if ( $max_quota_bytes > 0 ) {
+			$percentage = ( $current_usage / $max_quota_bytes ) * 100;
+		}
+
+		$progress_color = '#46b450';
+		if ( $percentage > 70 ) $progress_color = '#ffb900';
+		if ( $percentage > 90 ) $progress_color = '#dc3232';
+		?>
+		<div style="padding: 10px 0;">
+			<p style="margin-top:0;"><strong><?php esc_html_e( 'Storage Used:', 'nexura-upload-limits-manager' ); ?></strong> <?php echo esc_html( size_format( $current_usage ) ); ?> / <?php echo esc_html( $quota_display ); ?></p>
+			<div style="width: 100%; background: #e5e5e5; border-radius: 3px; height: 15px; overflow: hidden; margin: 10px 0;">
+				<div style="width: <?php echo esc_attr( min( 100, $percentage ) ); ?>%; background: <?php echo esc_attr( $progress_color ); ?>; height: 100%; transition: width 0.5s ease;"></div>
+			</div>
+			<p style="margin-bottom:0; text-align:right;"><small><?php echo esc_html( round( $percentage, 1 ) ); ?>% Used</small></p>
+		</div>
+		<?php
+	}
 
 	/**
 	 * AJAX handler to install Nexura Security in background.
@@ -125,15 +186,45 @@ class Nexura_Upload_Manager_Admin {
 		$upgrader = new Plugin_Upgrader( new Automatic_Upgrader_Skin() );
 		$installed = $upgrader->install( $api->download_link );
 
-		if ( $installed === true || is_wp_error( $installed ) ) {
+		if ( true === $installed ) {
 			$plugin_file = 'nexura-security/nexura-security.php';
-			activate_plugin( $plugin_file );
+			$result = activate_plugin( $plugin_file );
+			if ( is_wp_error( $result ) ) {
+				wp_send_json_error( array( 'message' => $result->get_error_message() ) );
+			}
 			// Prevent Freemius from redirecting
 			delete_transient( 'fs_plugin_nexura-security_activated' );
 			wp_send_json_success( array( 'message' => 'Installed' ) );
 		} else {
-			wp_send_json_error( array( 'message' => 'Install failed' ) );
+			$error_msg = is_wp_error( $installed ) ? $installed->get_error_message() : 'Install failed';
+			wp_send_json_error( array( 'message' => $error_msg ) );
 		}
+	}
+
+	/**
+	 * AJAX handler to save custom user quota.
+	 */
+	public function ajax_save_user_quota() {
+		check_ajax_referer( 'nexura_upload_users_nonce', 'nonce' );
+
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( array( 'message' => 'Insufficient permissions' ) );
+		}
+
+		$user_id = isset( $_POST['user_id'] ) ? intval( $_POST['user_id'] ) : 0;
+		$quota   = isset( $_POST['quota'] ) ? sanitize_text_field( wp_unslash( $_POST['quota'] ) ) : '';
+
+		if ( ! $user_id ) {
+			wp_send_json_error( array( 'message' => 'Invalid user ID' ) );
+		}
+
+		if ( empty( $quota ) || $quota === 'Default' ) {
+			delete_user_meta( $user_id, 'nexura_custom_storage_quota' );
+		} else {
+			update_user_meta( $user_id, 'nexura_custom_storage_quota', $quota );
+		}
+
+		wp_send_json_success( array( 'message' => 'Quota saved successfully' ) );
 	}
 
 	/**
@@ -141,7 +232,29 @@ class Nexura_Upload_Manager_Admin {
 	 */
 	public function render_page() {
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		$current_tab = isset( $_GET['tab'] ) ? sanitize_text_field( wp_unslash( $_GET['tab'] ) ) : 'global';
+		
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		if ( isset( $_GET['action'] ) ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			if ( $_GET['action'] === 'nexura_refresh_stats' ) {
+				check_admin_referer( 'nexura_stats_action' );
+				if ( class_exists( 'Nexura_Upload_Activity_Logger' ) ) {
+					Nexura_Upload_Activity_Logger::clear_stats_cache();
+				}
+				wp_safe_redirect( admin_url( 'admin.php?page=nexura-upload-manager&tab=' . $current_tab ) );
+				exit;
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			} elseif ( $_GET['action'] === 'nexura_recalculate_storage' ) {
+				check_admin_referer( 'nexura_stats_action' );
+				if ( class_exists( 'Nexura_Upload_Activity_Logger' ) ) {
+					Nexura_Upload_Activity_Logger::recalculate_storage();
+				}
+				wp_safe_redirect( admin_url( 'admin.php?page=nexura-upload-manager&tab=' . $current_tab ) );
+				exit;
+			}
+		}
 		?>
 		<div class="wrap">
 			<h1 class="wp-heading-inline"><?php esc_html_e( 'Nexura Upload Limits Manager - Maximum Upload File Size', 'nexura-upload-limits-manager' ); ?></h1>
@@ -149,14 +262,14 @@ class Nexura_Upload_Manager_Admin {
 			<?php settings_errors( 'nexura_upload_messages' ); ?>
 			
 			<div id="poststuff">
-				<div id="post-body" class="metabox-holder <?php echo $current_tab === 'support' ? 'columns-1' : 'columns-2'; ?>">
+				<div id="post-body" class="metabox-holder <?php echo esc_attr( $current_tab === 'support' ? 'columns-1' : 'columns-2' ); ?>">
 					
 					<!-- Main Content -->
 					<div id="post-body-content">
-						
 						<h2 class="nav-tab-wrapper" style="margin-bottom: 20px;">
 							<a href="?page=nexura-upload-manager&tab=global" class="nav-tab <?php echo $current_tab === 'global' ? 'nav-tab-active' : ''; ?>"><?php esc_html_e( 'Global Limit', 'nexura-upload-limits-manager' ); ?></a>
 							<a href="?page=nexura-upload-manager&tab=roles" class="nav-tab <?php echo $current_tab === 'roles' ? 'nav-tab-active' : ''; ?>"><?php esc_html_e( 'Role-Based Limit', 'nexura-upload-limits-manager' ); ?></a>
+							<a href="?page=nexura-upload-manager&tab=users" class="nav-tab <?php echo $current_tab === 'users' ? 'nav-tab-active' : ''; ?>"><?php esc_html_e( 'User Quotas', 'nexura-upload-limits-manager' ); ?></a>
 							<a href="?page=nexura-upload-manager&tab=status" class="nav-tab <?php echo $current_tab === 'status' ? 'nav-tab-active' : ''; ?>"><?php esc_html_e( 'System Status', 'nexura-upload-limits-manager' ); ?></a>
 							<a href="?page=nexura-upload-manager&tab=support" class="nav-tab <?php echo $current_tab === 'support' ? 'nav-tab-active' : ''; ?>"><?php esc_html_e( 'Support', 'nexura-upload-limits-manager' ); ?></a>
 						</h2>
@@ -169,6 +282,9 @@ class Nexura_Upload_Manager_Admin {
 							switch ( $current_tab ) {
 								case 'status':
 									include NEXURA_UPLOAD_MANAGER_DIR . 'includes/admin/views/status.php';
+									break;
+								case 'users':
+									include NEXURA_UPLOAD_MANAGER_DIR . 'includes/admin/views/user-quotas.php';
 									break;
 								case 'roles':
 									include NEXURA_UPLOAD_MANAGER_DIR . 'includes/admin/views/role-limit.php';
@@ -186,7 +302,6 @@ class Nexura_Upload_Manager_Admin {
 					<!-- Sidebar -->
 					<div id="postbox-container-1" class="postbox-container">
 						<?php include NEXURA_UPLOAD_MANAGER_DIR . 'includes/admin/views/sidebar-widget.php'; ?>
-						<?php include NEXURA_UPLOAD_MANAGER_DIR . 'includes/admin/views/storage-analysis.php'; ?>
 					</div>
 					<?php endif; ?>
 					

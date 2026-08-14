@@ -17,9 +17,131 @@ jQuery(document).ready(function($) {
 			}
 		});
 	});
+
+	// 2. Edit User Quota Logic
+	$(document).on("click", ".nexura-edit-quota-btn", function(e) {
+		e.preventDefault();
+		var userId = $(this).data("user");
+		$(".nexura-quota-view-" + userId).hide();
+		$(".nexura-quota-edit-" + userId).show();
+	});
+
+	$(document).on("click", ".nexura-cancel-quota-btn", function(e) {
+		e.preventDefault();
+		var userId = $(this).data("user");
+		$(".nexura-quota-edit-" + userId).hide();
+		$(".nexura-quota-view-" + userId).show();
+	});
+
+	// Helper function for inline notices
+	function showNotice(msg, type) {
+		var notice = $("#nexura-global-notice");
+		if (notice.length === 0) {
+			alert(msg);
+			return;
+		}
+		var icon = type === 'error' ? '✖ ' : '✓ ';
+		notice.text(icon + msg).css({
+			'background': type === 'error' ? '#fef2f2' : '#ecfdf5',
+			'color': type === 'error' ? '#991b1b' : '#065f46',
+			'border-color': type === 'error' ? '#fecaca' : '#a7f3d0',
+			'display': 'inline-block'
+		}).fadeIn();
+		setTimeout(function() {
+			notice.fadeOut();
+		}, 3000);
+	}
+
+	$(document).on("click", ".nexura-save-quota-btn", function(e) {
+		e.preventDefault();
+		var btn = $(this);
+		var userId = btn.data("user");
+		var nonce = btn.data("nonce");
+		var quota = $(".nexura-quota-input-" + userId).val();
+		var spinner = $(".nexura-quota-spinner-" + userId);
+
+		btn.prop("disabled", true);
+		spinner.addClass("is-active");
+
+		$.post(ajaxurl, {
+			action: "nexura_save_user_quota",
+			nonce: nonce,
+			user_id: userId,
+			quota: quota
+		}, function(response) {
+			if (response.success) {
+				showNotice("Quota updated successfully!", "success");
+				setTimeout(function() {
+					location.reload();
+				}, 1000);
+			} else {
+				showNotice("Error: " + response.data.message, "error");
+				btn.prop("disabled", false);
+				spinner.removeClass("is-active");
+			}
+		}).fail(function() {
+			showNotice("A server error occurred while saving.", "error");
+			btn.prop("disabled", false);
+			spinner.removeClass("is-active");
+		});
+	});
+
+	// 3. Add New User Quota
+	$(document).on("click", "#nexura-add-quota-btn", function(e) {
+		e.preventDefault();
+		var btn = $(this);
+		var userId = $("#new_quota_user_id").val();
+		var quota = $("#new_quota_input").val();
+		var nonce = btn.data("nonce");
+		var spinner = $(".nexura-add-quota-spinner");
+
+		if (!userId || userId === "-1" || userId === "") {
+			showNotice("Please select a user.", "error");
+			return;
+		}
+
+		if (!quota) {
+			showNotice("Please enter a quota.", "error");
+			return;
+		}
+
+		btn.prop("disabled", true);
+		spinner.addClass("is-active");
+
+		$.post(ajaxurl, {
+			action: "nexura_save_user_quota",
+			nonce: nonce,
+			user_id: userId,
+			quota: quota
+		}, function(response) {
+			if (response.success) {
+				showNotice("Quota added successfully!", "success");
+				setTimeout(function() {
+					location.reload();
+				}, 1000);
+			} else {
+				showNotice("Error: " + response.data.message, "error");
+				btn.prop("disabled", false);
+				spinner.removeClass("is-active");
+			}
+		}).fail(function() {
+			showNotice("A server error occurred while saving.", "error");
+			btn.prop("disabled", false);
+			spinner.removeClass("is-active");
+		});
+	});
+
+	// Live Search for user quotas
+	$('#nexura-user-search').on('keyup', function() {
+		var value = $(this).val().toLowerCase();
+		$('.nexura-search-item').filter(function() {
+			$(this).toggle($(this).data('search').indexOf(value) > -1);
+		});
+	});
+
 });
 
-// 3. Initialize Storage Chart
+// 4. Initialize Storage Chart
 document.addEventListener('DOMContentLoaded', function() {
 	var canvas = document.getElementById('storageChart');
 	if ( canvas && typeof nexura_admin_vars !== 'undefined' && nexura_admin_vars.chart_labels ) {
