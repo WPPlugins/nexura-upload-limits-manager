@@ -87,28 +87,36 @@ class Nexura_Upload_Manager_Limits {
 	}
 
 	/**
-	 * Filter the upload size limit for WordPress.
+	 * Get the effective per-file upload limit for a given user.
+	 * 
+	 * @param int $user_id Optional user ID. Defaults to current user.
+	 * @return int Max file size in bytes. 0 if no custom limit is set (use WP default).
 	 */
-	public static function filter_upload_size_limit( $size ) {
-		// First check if user has a role-based limit
-		if ( is_user_logged_in() ) {
-			$user = wp_get_current_user();
+	public static function get_effective_per_file_limit( $user_id = 0 ) {
+		if ( ! $user_id ) {
+			$user_id = get_current_user_id();
+		}
+
+		if ( $user_id ) {
+			$user = get_userdata( $user_id );
 			$role_limits = get_option( 'nexura_role_upload_limits', array() );
 			$max_limit_bytes = 0;
 			$has_role_limit = false;
 			$has_unlimited = false;
 			
-			foreach ( (array) $user->roles as $role ) {
-				if ( ! empty( $role_limits[ $role ] ) && $role_limits[ $role ] !== 'Default' ) {
-					if ( $role_limits[ $role ] === 'Unlimited' ) {
-						$has_unlimited = true;
-					} else {
-						$limit_bytes = wp_convert_hr_to_bytes( $role_limits[ $role ] );
-						if ( $limit_bytes > $max_limit_bytes ) {
-							$max_limit_bytes = $limit_bytes;
+			if ( $user ) {
+				foreach ( (array) $user->roles as $role ) {
+					if ( ! empty( $role_limits[ $role ] ) && $role_limits[ $role ] !== 'Default' ) {
+						if ( $role_limits[ $role ] === 'Unlimited' ) {
+							$has_unlimited = true;
+						} else {
+							$limit_bytes = wp_convert_hr_to_bytes( $role_limits[ $role ] );
+							if ( $limit_bytes > $max_limit_bytes ) {
+								$max_limit_bytes = $limit_bytes;
+							}
 						}
+						$has_role_limit = true;
 					}
-					$has_role_limit = true;
 				}
 			}
 
@@ -130,6 +138,17 @@ class Nexura_Upload_Manager_Limits {
 			return wp_convert_hr_to_bytes( $global_limit );
 		}
 
+		return 0;
+	}
+
+	/**
+	 * Filter the upload size limit for WordPress.
+	 */
+	public static function filter_upload_size_limit( $size ) {
+		$limit = self::get_effective_per_file_limit();
+		if ( $limit > 0 ) {
+			return $limit;
+		}
 		return $size;
 	}
 
@@ -303,17 +322,22 @@ class Nexura_Upload_Manager_Limits {
 		$success = true;
 
 		// Clean invalid values
-		$is_valid_upload = ! empty( $upload_limit ) && $upload_limit !== 'Default' && $upload_limit !== 'Unlimited';
+		$is_valid_upload = ! empty( $upload_limit ) && $upload_limit !== 'Default';
 		$is_valid_memory = ! empty( $memory_limit ) && $memory_limit !== 'Default';
 
 		// Calculate post_max_size
 		$post_max_size = $upload_limit;
 		if ( $is_valid_upload ) {
-			$num = (int) $upload_limit;
-			$unit = strtoupper( substr( $upload_limit, -1 ) );
-			if ( $num > 0 ) {
-				$post_num = ceil( $num * 1.25 );
-				$post_max_size = $post_num . $unit;
+			if ( $upload_limit === 'Unlimited' ) {
+				$upload_limit = '1024G';
+				$post_max_size = '1280G';
+			} else {
+				$num = (int) $upload_limit;
+				$unit = strtoupper( substr( $upload_limit, -1 ) );
+				if ( $num > 0 ) {
+					$post_num = ceil( $num * 1.25 );
+					$post_max_size = $post_num . $unit;
+				}
 			}
 		}
 

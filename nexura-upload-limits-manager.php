@@ -3,7 +3,7 @@
  * Plugin Name:       Nexura Upload Limits Manager – Increase Maximum Upload File Size
  * Plugin URI:        https://wordpress.org/plugins/nexura-upload-limits-manager
  * Description:       Easily increase maximum upload file size, PHP memory limit & execution time. Features role/user upload quotas and storage analytics.
- * Version:           1.0.3
+ * Version:           1.0.4
  * Author:            Nexura Security
  * Author URI:        https://nexurasecurity.com/
  * License:           GPLv2 or later
@@ -20,7 +20,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define Plugin Constants
-define( 'NEXURA_UPLOAD_MANAGER_VERSION', '1.0.3' );
+define( 'NEXURA_UPLOAD_MANAGER_VERSION', '1.0.4' );
 define( 'NEXURA_UPLOAD_MANAGER_FILE', __FILE__ );
 define( 'NEXURA_UPLOAD_MANAGER_DIR', plugin_dir_path( __FILE__ ) );
 define( 'NEXURA_UPLOAD_MANAGER_URL', plugin_dir_url( __FILE__ ) );
@@ -93,6 +93,9 @@ class Nexura_Upload_Manager {
 		if ( ! wp_next_scheduled( 'nexura_daily_disk_check' ) ) {
 			wp_schedule_event( time(), 'daily', 'nexura_daily_disk_check' );
 		}
+		if ( ! wp_next_scheduled( 'nexura_chunk_cleanup_event' ) ) {
+			wp_schedule_event( time(), 'daily', 'nexura_chunk_cleanup_event' );
+		}
 	}
 
 	/**
@@ -103,15 +106,8 @@ class Nexura_Upload_Manager {
 	 */
 	public function deactivate() {
 		Nexura_Upload_Manager_Limits::remove_server_config();
-		$timestamp = wp_next_scheduled( 'nexura_daily_disk_check' );
-		if ( $timestamp ) {
-			wp_unschedule_event( $timestamp, 'nexura_daily_disk_check' );
-		}
-		
-		$chunk_cleanup_timestamp = wp_next_scheduled( 'nexura_chunk_cleanup_event' );
-		if ( $chunk_cleanup_timestamp ) {
-			wp_unschedule_event( $chunk_cleanup_timestamp, 'nexura_chunk_cleanup_event' );
-		}
+		wp_clear_scheduled_hook( 'nexura_daily_disk_check' );
+		wp_clear_scheduled_hook( 'nexura_chunk_cleanup_event' );
 	}
 
 	/**
@@ -121,6 +117,25 @@ class Nexura_Upload_Manager {
 		$current_db_version = get_option( 'nexura_db_version', '1.0.0' );
 		if ( version_compare( $current_db_version, NEXURA_UPLOAD_MANAGER_VERSION, '<' ) ) {
 			require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-activity-logger.php';
+			
+			// 1.0.4 DB Migration: Clean up duplicate attachment_id logs before applying UNIQUE KEY
+			if ( version_compare( $current_db_version, '1.0.4', '<' ) ) {
+				global $wpdb;
+				$logs_table = $wpdb->prefix . 'nexura_upload_logs';
+				
+				// Ensure table exists before querying
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+				if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $logs_table ) ) === $logs_table ) {
+					// Delete older duplicate records, keeping the one with the highest ID
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+					$wpdb->query( "
+						DELETE t1 FROM {$logs_table} t1
+						INNER JOIN {$logs_table} t2
+						WHERE t1.attachment_id = t2.attachment_id AND t1.id < t2.id
+					" );
+				}
+			}
+
 			Nexura_Upload_Activity_Logger::create_tables();
 			update_option( 'nexura_db_version', NEXURA_UPLOAD_MANAGER_VERSION );
 		}

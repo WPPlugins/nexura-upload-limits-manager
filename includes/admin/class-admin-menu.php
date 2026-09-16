@@ -18,6 +18,7 @@ class Nexura_Upload_Manager_Admin {
 		add_action( 'wp_ajax_nexura_install_security', array( $this, 'ajax_install_security' ) );
 		add_action( 'wp_ajax_nexura_save_user_quota', array( $this, 'ajax_save_user_quota' ) );
 		add_action( 'wp_dashboard_setup', array( $this, 'register_dashboard_widget' ) );
+		add_action( 'admin_init', array( $this, 'process_actions' ) );
 	}
 
 
@@ -228,33 +229,54 @@ class Nexura_Upload_Manager_Admin {
 	}
 
 	/**
-	 * Render the Settings Page.
+	 * Process admin actions before headers are sent.
 	 */
-	public function render_page() {
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+	public function process_actions() {
+		if ( ! isset( $_GET['page'] ) || $_GET['page'] !== 'nexura-upload-manager' ) {
+			return;
+		}
+
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		$current_tab = isset( $_GET['tab'] ) ? sanitize_text_field( wp_unslash( $_GET['tab'] ) ) : 'global';
 		
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		if ( isset( $_GET['action'] ) ) {
+			$redirect_url = '';
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 			if ( $_GET['action'] === 'nexura_refresh_stats' ) {
 				check_admin_referer( 'nexura_stats_action' );
 				if ( class_exists( 'Nexura_Upload_Activity_Logger' ) ) {
 					Nexura_Upload_Activity_Logger::clear_stats_cache();
 				}
-				wp_safe_redirect( admin_url( 'admin.php?page=nexura-upload-manager&tab=' . $current_tab ) );
-				exit;
+				$redirect_url = admin_url( 'admin.php?page=nexura-upload-manager&tab=' . $current_tab );
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 			} elseif ( $_GET['action'] === 'nexura_recalculate_storage' ) {
 				check_admin_referer( 'nexura_stats_action' );
 				if ( class_exists( 'Nexura_Upload_Activity_Logger' ) ) {
 					Nexura_Upload_Activity_Logger::recalculate_storage();
 				}
-				wp_safe_redirect( admin_url( 'admin.php?page=nexura-upload-manager&tab=' . $current_tab ) );
+				$redirect_url = admin_url( 'admin.php?page=nexura-upload-manager&tab=' . $current_tab );
+			}
+
+			if ( ! empty( $redirect_url ) ) {
+				if ( headers_sent() ) {
+					echo '<script type="text/javascript">window.location.href="' . esc_url_raw( $redirect_url ) . '";</script>';
+				} else {
+					wp_safe_redirect( $redirect_url );
+				}
 				exit;
 			}
 		}
+	}
+
+	/**
+	 * Render the Settings Page.
+	 */
+	public function render_page() {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$current_tab = isset( $_GET['tab'] ) ? sanitize_text_field( wp_unslash( $_GET['tab'] ) ) : 'global';
+
 		?>
 		<div class="wrap">
 			<h1 class="wp-heading-inline"><?php esc_html_e( 'Nexura Upload Limits Manager - Maximum Upload File Size', 'nexura-upload-limits-manager' ); ?></h1>

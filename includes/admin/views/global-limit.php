@@ -5,7 +5,7 @@ $nexura_global_limit = get_option( 'nexura_global_upload_limit', '40M' );
 $nexura_exec_time    = get_option( 'nexura_max_execution_time', '120' );
 $nexura_memory_limit = get_option( 'nexura_memory_limit', '512M' );
 
-$nexura_target_bytes      = wp_convert_hr_to_bytes( $nexura_global_limit );
+$nexura_target_bytes      = ( $nexura_global_limit === 'Unlimited' ) ? wp_convert_hr_to_bytes( '1024G' ) : wp_convert_hr_to_bytes( $nexura_global_limit );
 $nexura_real_upload_bytes = wp_convert_hr_to_bytes( ini_get( 'upload_max_filesize' ) );
 $nexura_real_post_bytes   = wp_convert_hr_to_bytes( ini_get( 'post_max_size' ) );
 $nexura_real_limit        = min( $nexura_real_upload_bytes, $nexura_real_post_bytes );
@@ -24,7 +24,7 @@ $nexura_size_options = array(
 	'2G'    => __( '2 GB', 'nexura-upload-limits-manager' ),
 	'5G'    => __( '5 GB', 'nexura-upload-limits-manager' ),
 	'10G'   => __( '10 GB', 'nexura-upload-limits-manager' ),
-	'1024G' => __( 'Unlimited', 'nexura-upload-limits-manager' ),
+	'Unlimited' => __( 'Unlimited', 'nexura-upload-limits-manager' ),
 );
 
 $nexura_memory_options = array(
@@ -98,8 +98,11 @@ $nexura_memory_options = array(
 		</form>
 	</div>
 	<?php include NEXURA_UPLOAD_MANAGER_DIR . 'includes/admin/views/storage-analysis.php'; ?>
+	<div class="nexura-faq-box" style="grid-column: 1 / -1;">
+		<h4><?php esc_html_e( 'Q: I need advanced security for my uploaded files, what should I use?', 'nexura-upload-limits-manager' ); ?></h4>
+		<p><?php echo wp_kses_post( __( 'A: We highly recommend installing our <strong>Nexura Security</strong> WAF from the right sidebar. It automatically scans uploads for malware and protects your site.', 'nexura-upload-limits-manager' ) ); ?></p>
+	</div>
 </div>
-
 <hr style="margin: 30px 0 20px; border: 0; border-top: 1px solid #dcdcde;">
 
 <h3 style="margin-bottom: 15px;"><?php esc_html_e( 'Frequently Asked Questions', 'nexura-upload-limits-manager' ); ?></h3>
@@ -135,9 +138,5 @@ $nexura_memory_options = array(
 	<div class="nexura-faq-box">
 		<h4><?php esc_html_e( 'Q: What does the "Recalculate Storage" button do?', 'nexura-upload-limits-manager' ); ?></h4>
 		<p><?php esc_html_e( "A: If you manually delete files directly from your server via FTP, or if the storage analytics ever become out of sync, clicking this button will perform a deep scan of your media library and update the database to reflect your exact physical disk usage.", 'nexura-upload-limits-manager' ); ?></p>
-	</div>
-	<div class="nexura-faq-box" style="grid-column: 1 / -1;">
-		<h4><?php esc_html_e( 'Q: I need advanced security for my uploaded files, what should I use?', 'nexura-upload-limits-manager' ); ?></h4>
-		<p><?php echo wp_kses_post( __( 'A: We highly recommend installing our <strong>Nexura Security</strong> WAF from the right sidebar. It automatically scans uploads for malware and protects your site.', 'nexura-upload-limits-manager' ) ); ?></p>
 	</div>
 </div>

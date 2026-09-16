@@ -3,7 +3,7 @@ Contributors: prokashsarker2026, nexurasecurity
 Tags: upload limit, max upload size, file upload, chunked upload, storage quota
 Requires at least: 5.6
 Tested up to: 7.1
-Stable tag: 1.0.3
+Stable tag: 1.0.4
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -96,6 +96,11 @@ Absolutely not. The plugin strictly operates in the WordPress admin panel and ba
 
 
 == Changelog ==
+
+= 1.0.4 =
+* Fix: Addressed an edge-case fatal error related to improper `.htaccess` configuration values when selecting "Unlimited" upload size.
+* Fix: Resolved a "headers already sent" PHP warning triggered under specific server conditions during background storage calculations.
+* Enhancement: Hardened UI logic for safer limits modifications.
 
 = 1.0.3 =
 * Feature: Introduced the Smart Chunked Upload Engine. Helps work around per-request server upload limits by securely splitting and merging large files.

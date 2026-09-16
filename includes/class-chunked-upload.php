@@ -29,9 +29,6 @@ class Nexura_Chunked_Upload {
 		
 		// Garbage collection event
 		add_action( 'nexura_chunk_cleanup_event', array( __CLASS__, 'cleanup_temp_chunks' ) );
-		if ( ! wp_next_scheduled( 'nexura_chunk_cleanup_event' ) ) {
-			wp_schedule_event( time(), 'daily', 'nexura_chunk_cleanup_event' );
-		}
 	}
 
 	/**
@@ -117,6 +114,15 @@ class Nexura_Chunked_Upload {
 		if ( $total_size <= 0 ) {
 			wp_send_json_error( array( 'message' => 'Invalid total size.' ) );
 		}
+
+		// Enforce per-file upload limit (Global/Role based)
+		if ( ! class_exists( 'Nexura_Upload_Manager_Limits' ) ) {
+			require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-upload-limits.php';
+		}
+		$effective_limit = Nexura_Upload_Manager_Limits::get_effective_per_file_limit( $user_id );
+		if ( $effective_limit > 0 && $total_size > $effective_limit ) {
+			wp_send_json_error( array( 'message' => sprintf( 'File size exceeds your per-file upload limit (%s).', size_format( $effective_limit ) ) ) );
+		}
 		
 		// File data
 		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash
@@ -142,71 +148,102 @@ class Nexura_Chunked_Upload {
 		$session = $wpdb->get_row( $wpdb->prepare( "SELECT id, expected_size, received_size FROM {$sessions_table} WHERE session_id = %s AND user_id = %d AND status = 'uploading'", $session_id, $user_id ) );
 
 		if ( ! $session ) {
-			require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-upload-limits.php';
-			
-			// Mock a file array with the total size to pass to our quota checker
-			$mock_file = array( 'size' => $total_size, 'name' => $name );
-			$quota_check = Nexura_Upload_Manager_Limits::check_storage_quota( $mock_file );
-			
-			if ( isset( $quota_check['error'] ) ) {
-				wp_send_json_error( array( 'message' => $quota_check['error'] ) );
-			}
-			
-			// Insert session to reserve quota persistently. 
-			// If two out-of-order chunks arrive simultaneously, the UNIQUE(session_id) constraint will fail the second one.
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
-			$inserted = $wpdb->insert(
-				$sessions_table,
-				array(
-					'session_id'    => $session_id,
-					'user_id'       => $user_id,
-					'file_name'     => $name,
-					'expected_size' => $total_size,
-					'received_size' => 0,
-					'total_chunks'  => $chunks,
-					'status'        => 'uploading',
-					'expires_at'    => gmdate( 'Y-m-d H:i:s', time() + 86400 ) // expires in 1 day
-				),
-				array( '%s', '%d', '%s', '%d', '%d', '%d', '%s', '%s' )
-			);
+			$lock_name = 'nexura_quota_' . $user_id;
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$wpdb->query( $wpdb->prepare( "SELECT GET_LOCK(%s, 10)", $lock_name ) );
 
-			if ( ! $inserted ) {
-				// Another concurrent chunk created the session exactly at the same time. Just fetch it and proceed!
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-				$session = $wpdb->get_row( $wpdb->prepare( "SELECT id, expected_size, received_size FROM {$sessions_table} WHERE session_id = %s AND user_id = %d AND status = 'uploading'", $session_id, $user_id ) );
-				if ( ! $session ) {
-					wp_send_json_error( array( 'message' => 'Upload session invalid or expired.' ) );
-				}
-			} else {
-				// Atomic quota check: Re-verify usage AFTER insert to prevent race condition bypass
-				$post_insert_usage = Nexura_Upload_Activity_Logger::get_user_storage_usage( $user_id );
-				$role_quotas = get_option( 'nexura_role_storage_quotas', array() );
-				$max_quota_bytes = 0;
-				foreach ( (array) wp_get_current_user()->roles as $role ) {
-					if ( ! empty( $role_quotas[ $role ] ) && $role_quotas[ $role ] !== 'Unlimited' ) {
-						$quota_bytes = wp_convert_hr_to_bytes( $role_quotas[ $role ] );
-						if ( $quota_bytes > $max_quota_bytes ) {
-							$max_quota_bytes = $quota_bytes;
-						}
-					}
-				}
-				$custom_quota = get_user_meta( $user_id, 'nexura_custom_storage_quota', true );
-				if ( ! empty( $custom_quota ) && $custom_quota !== 'Default' ) {
-					$max_quota_bytes = wp_convert_hr_to_bytes( $custom_quota );
-				}
-				if ( $max_quota_bytes > 0 && $post_insert_usage > $max_quota_bytes ) {
-					// Rollback
-					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-					$wpdb->query( $wpdb->prepare( "DELETE FROM {$sessions_table} WHERE session_id = %s", $session_id ) );
-					wp_send_json_error( array( 'message' => 'Quota bypassed via concurrent upload. Request blocked.' ) );
+			// Re-check session inside lock to prevent race condition
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+			$session = $wpdb->get_row( $wpdb->prepare( "SELECT id, expected_size, received_size FROM {$sessions_table} WHERE session_id = %s AND user_id = %d AND status = 'uploading'", $session_id, $user_id ) );
+
+			if ( ! $session ) {
+				require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-upload-limits.php';
+				
+				$file_type_check = wp_check_filetype( $name );
+				if ( empty( $file_type_check['ext'] ) || empty( $file_type_check['type'] ) ) {
+					// Release lock before error
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+					$wpdb->query( $wpdb->prepare( "SELECT RELEASE_LOCK(%s)", $lock_name ) );
+					wp_send_json_error( array( 'message' => 'Sorry, you are not allowed to upload this file type.' ) );
 				}
 				
-				// Manually construct the session object for the rest of the script
-				$session = (object) array(
-					'expected_size' => $total_size,
-					'received_size' => 0,
+				// Mock a file array with the total size to pass to our quota checker
+				$mock_file = array( 'size' => $total_size, 'name' => $name );
+				$quota_check = Nexura_Upload_Manager_Limits::check_storage_quota( $mock_file );
+				
+				if ( isset( $quota_check['error'] ) ) {
+					// Release lock before error
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+					$wpdb->query( $wpdb->prepare( "SELECT RELEASE_LOCK(%s)", $lock_name ) );
+					wp_send_json_error( array( 'message' => $quota_check['error'] ) );
+				}
+				
+				// Insert session to reserve quota persistently. 
+				// If two out-of-order chunks arrive simultaneously, the UNIQUE(session_id) constraint will fail the second one.
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
+				$inserted = $wpdb->insert(
+					$sessions_table,
+					array(
+						'session_id'    => $session_id,
+						'user_id'       => $user_id,
+						'file_name'     => $name,
+						'expected_size' => $total_size,
+						'received_size' => 0,
+						'total_chunks'  => $chunks,
+						'status'        => 'uploading',
+						'expires_at'    => gmdate( 'Y-m-d H:i:s', time() + 86400 ) // expires in 1 day
+					),
+					array( '%s', '%d', '%s', '%d', '%d', '%d', '%s', '%s' )
 				);
+
+				if ( ! $inserted ) {
+					// Another concurrent chunk created the session exactly at the same time. Just fetch it and proceed!
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+					$session = $wpdb->get_row( $wpdb->prepare( "SELECT id, expected_size, received_size FROM {$sessions_table} WHERE session_id = %s AND user_id = %d AND status = 'uploading'", $session_id, $user_id ) );
+					if ( ! $session ) {
+						// Release lock before error
+						// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+						$wpdb->query( $wpdb->prepare( "SELECT RELEASE_LOCK(%s)", $lock_name ) );
+						wp_send_json_error( array( 'message' => 'Upload session invalid or expired.' ) );
+					}
+				} else {
+					// Atomic quota check: Re-verify usage AFTER insert to prevent race condition bypass
+					$post_insert_usage = Nexura_Upload_Activity_Logger::get_user_storage_usage( $user_id );
+					$role_quotas = get_option( 'nexura_role_storage_quotas', array() );
+					$max_quota_bytes = 0;
+					foreach ( (array) wp_get_current_user()->roles as $role ) {
+						if ( ! empty( $role_quotas[ $role ] ) && $role_quotas[ $role ] !== 'Unlimited' ) {
+							$quota_bytes = wp_convert_hr_to_bytes( $role_quotas[ $role ] );
+							if ( $quota_bytes > $max_quota_bytes ) {
+								$max_quota_bytes = $quota_bytes;
+							}
+						}
+					}
+					$custom_quota = get_user_meta( $user_id, 'nexura_custom_storage_quota', true );
+					if ( ! empty( $custom_quota ) && $custom_quota !== 'Default' ) {
+						$max_quota_bytes = wp_convert_hr_to_bytes( $custom_quota );
+					}
+					if ( $max_quota_bytes > 0 && $post_insert_usage > $max_quota_bytes ) {
+						// Rollback
+						// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+						$wpdb->query( $wpdb->prepare( "DELETE FROM {$sessions_table} WHERE session_id = %s", $session_id ) );
+						// Release lock before error
+						// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+						$wpdb->query( $wpdb->prepare( "SELECT RELEASE_LOCK(%s)", $lock_name ) );
+						wp_send_json_error( array( 'message' => 'Quota bypassed via concurrent upload. Request blocked.' ) );
+					}
+					
+					// Manually construct the session object for the rest of the script
+					$session = (object) array(
+						'expected_size' => $total_size,
+						'received_size' => 0,
+					);
+				}
 			}
+
+			// Release lock after everything is done
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$wpdb->query( $wpdb->prepare( "SELECT RELEASE_LOCK(%s)", $lock_name ) );
 		}
 
 		// Prevent quota bypass by rejecting chunks that exceed expected size exactly
@@ -287,7 +324,15 @@ class Nexura_Chunked_Upload {
 		if ( rename( $file_data['tmp_name'], $chunk_file ) ) {
 			// Update received size atomically only if file rename succeeded
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-			$wpdb->query( $wpdb->prepare( "UPDATE {$sessions_table} SET received_size = received_size + %d WHERE session_id = %s", $chunk_size, $session_id ) );
+			$update_result = $wpdb->query( $wpdb->prepare( "UPDATE {$sessions_table} SET received_size = received_size + %d WHERE session_id = %s", $chunk_size, $session_id ) );
+			
+			if ( false === $update_result ) {
+				// DB update failed after file rename! Rollback the lock and the file to prevent inconsistent state
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+				$wpdb->delete( $chunks_table, array( 'session_id' => $session_id, 'chunk_index' => $chunk ), array( '%s', '%d' ) );
+				wp_delete_file( $chunk_file );
+				wp_send_json_error( array( 'message' => 'Database update failed. Chunk reverted.' ) );
+			}
 			$session->received_size += $chunk_size;
 		} else {
 			// Release the atomic lock so the chunk can be retried
@@ -300,6 +345,20 @@ class Nexura_Chunked_Upload {
 		// 5. Check if all chunks have arrived
 		// --------------------------------------------------------
 		if ( (int) $session->received_size === (int) $session->expected_size ) {
+			// SECURITY CHECK: Verify DB chunk count matches total chunks
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+			$db_chunk_count = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(id) FROM {$chunks_table} WHERE session_id = %s", $session_id ) );
+			if ( $db_chunk_count !== $chunks ) {
+				wp_send_json_error( array( 'message' => 'Chunk count mismatch in database. Upload failed.' ) );
+			}
+
+			// SECURITY CHECK: Verify all chunk files actually exist on disk
+			for ( $i = 0; $i < $chunks; $i++ ) {
+				if ( ! file_exists( $session_dir . '/' . $i . '.part' ) ) {
+					wp_send_json_error( array( 'message' => 'Missing chunk file. Merge aborted.' ) );
+				}
+			}
+
 			$final_temp_file = $session_dir . '/merged_' . $name;
 			
 			// Update status to processing
@@ -311,11 +370,11 @@ class Nexura_Chunked_Upload {
 			}
 			
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
-			$out = @fopen( $final_temp_file, 'wb' );
+			$out = fopen( $final_temp_file, 'wb' );
 			if ( $out ) {
 				for ( $i = 0; $i < $chunks; $i++ ) {
 					// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
-					$in = @fopen( $session_dir . '/' . $i . '.part', 'rb' );
+					$in = fopen( $session_dir . '/' . $i . '.part', 'rb' );
 					if ( $in ) {
 						// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread
 						while ( $buff = fread( $in, 4096 ) ) {
@@ -323,12 +382,15 @@ class Nexura_Chunked_Upload {
 							fwrite( $out, $buff );
 						}
 						// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-						@fclose( $in );
+						fclose( $in );
+					} else {
+						// Error handling if file couldn't be opened despite file_exists check
+						wp_send_json_error( array( 'message' => 'Failed to read chunk during merge.' ) );
 					}
 					wp_delete_file( $session_dir . '/' . $i . '.part' );
 				}
 				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-				@fclose( $out );
+				fclose( $out );
 			} else {
 				wp_send_json_error( array( 'message' => 'Failed to create merged file.' ) );
 			}
@@ -413,7 +475,7 @@ class Nexura_Chunked_Upload {
 		}
 
 		// Fallback for orphaned directories (if any) older than 48 hours to be safe
-		$session_dirs = glob( $temp_dir . '*', GLOB_ONLYDIR );
+		$session_dirs = glob( trailingslashit( $temp_dir ) . '*', GLOB_ONLYDIR );
 		$now   = time();
 
 		if ( $session_dirs ) {

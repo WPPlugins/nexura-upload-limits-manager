@@ -123,7 +123,7 @@ class Nexura_Upload_Manager_Server_Status {
 		$disabled = array_map( 'trim', $disabled );
 		if ( function_exists('exec') && ! in_array( 'exec', $disabled, true ) ) {
 			if ( strtoupper( substr( PHP_OS, 0, 3 ) ) === 'WIN' ) {
-				@exec('wmic OS get FreePhysicalMemory,TotalVisibleMemorySize /Value', $output);
+				exec('wmic OS get FreePhysicalMemory,TotalVisibleMemorySize /Value', $output);
 				if ( ! empty($output) ) {
 					$free = 0; $total = 0;
 					foreach ($output as $line) {
@@ -143,7 +143,7 @@ class Nexura_Upload_Manager_Server_Status {
 				}
 			} else {
 				if ( is_readable( '/proc/meminfo' ) ) {
-					$meminfo = @file_get_contents('/proc/meminfo');
+					$meminfo = file_get_contents('/proc/meminfo');
 					if ( $meminfo ) {
 						$total = 0; $free = 0;
 						if ( preg_match( '/MemTotal:\s+(\d+)\s+kB/', $meminfo, $matches ) ) {
@@ -166,7 +166,7 @@ class Nexura_Upload_Manager_Server_Status {
 		}
 
 		$status['system_ram_usage'] = array(
-			'title'   => 'System RAM Usage',
+			'title'   => 'Server-Reported RAM Capacity',
 			'status'  => 'ok',
 			'message' => $system_ram_msg,
 			'raw_used' => $ram_used,
@@ -174,8 +174,8 @@ class Nexura_Upload_Manager_Server_Status {
 		);
 
 		// System Disk Usage
-		$disk_total = @disk_total_space( ABSPATH );
-		$disk_free  = @disk_free_space( ABSPATH );
+		$disk_total = function_exists( 'disk_total_space' ) ? disk_total_space( ABSPATH ) : false;
+		$disk_free  = function_exists( 'disk_free_space' ) ? disk_free_space( ABSPATH ) : false;
 		$disk_raw_used = 0;
 		if ( $disk_total !== false && $disk_free !== false && $disk_total > 0 ) {
 			$disk_used    = $disk_total - $disk_free;
@@ -183,7 +183,7 @@ class Nexura_Upload_Manager_Server_Status {
 			$disk_percent = round( ( $disk_used / $disk_total ) * 100, 2 );
 			$disk_status  = $disk_percent >= 90 ? 'warning' : 'ok';
 			$status['system_disk_usage'] = array(
-				'title'   => 'Server Disk Usage',
+				'title'   => 'Detected Filesystem Capacity (Shared environments may vary)',
 				'status'  => $disk_status,
 				'message' => size_format( $disk_used ) . ' used out of ' . size_format( $disk_total ) . ' (' . $disk_percent . '%)',
 				'raw_used' => $disk_raw_used,

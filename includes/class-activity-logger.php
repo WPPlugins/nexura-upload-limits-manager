@@ -16,6 +16,8 @@ class Nexura_Upload_Activity_Logger {
 		// Clear storage stats cache when media changes.
 		add_action( 'add_attachment', array( __CLASS__, 'clear_stats_cache' ) );
 		add_action( 'delete_attachment', array( __CLASS__, 'clear_stats_cache' ) );
+		// Background sync event
+		add_action( 'nexura_sync_media_event', array( __CLASS__, 'sync_existing_media_event' ) );
 	}
 
 	/**
@@ -36,7 +38,7 @@ class Nexura_Upload_Activity_Logger {
 			category varchar(50) NOT NULL,
 			upload_date datetime DEFAULT CURRENT_TIMESTAMP NOT NULL,
 			PRIMARY KEY  (id),
-			KEY attachment_id (attachment_id),
+			UNIQUE KEY attachment_id (attachment_id),
 			KEY category (category)
 		) $charset_collate;
 		
@@ -86,6 +88,76 @@ class Nexura_Upload_Activity_Logger {
 	}
 
 	/**
+	 * Calculate total disk usage for an attachment (original + generated thumbnails).
+	 *
+	 * @param int $attachment_id
+	 * @return int Total bytes.
+	 */
+	public static function calculate_attachment_disk_usage( $attachment_id ) {
+		$file = get_attached_file( $attachment_id );
+		if ( ! $file || ! file_exists( $file ) ) {
+			return 0;
+		}
+
+		$files = array( $file );
+		$dirname = dirname( $file );
+		
+		$metadata = wp_get_attachment_metadata( $attachment_id );
+		if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
+			foreach ( $metadata['sizes'] as $size_info ) {
+				if ( ! empty( $size_info['file'] ) ) {
+					$files[] = $dirname . '/' . $size_info['file'];
+				}
+			}
+		}
+
+		// Include scaled or original image if present in metadata
+		if ( ! empty( $metadata['original_image'] ) ) {
+			$files[] = $dirname . '/' . $metadata['original_image'];
+		}
+		
+		$files = array_unique( $files );
+		
+		$total_size = 0;
+		foreach ( $files as $path ) {
+			if ( file_exists( $path ) ) {
+				$total_size += filesize( $path );
+			}
+		}
+
+		return $total_size;
+	}
+
+	/**
+	 * Update attachment storage log after metadata generation to include thumbnails.
+	 *
+	 * @param array $metadata
+	 * @param int   $attachment_id
+	 * @return array
+	 */
+	public static function log_upload_footprint( $metadata, $attachment_id ) {
+		global $wpdb;
+		$table_name = $wpdb->prefix . 'nexura_upload_logs';
+		
+		$total_size = self::calculate_attachment_disk_usage( $attachment_id );
+		
+		if ( $total_size > 0 ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$wpdb->update( 
+				$table_name, 
+				array( 'file_size' => $total_size ), 
+				array( 'attachment_id' => $attachment_id ), 
+				array( '%d' ), 
+				array( '%d' ) 
+			);
+			
+			self::clear_stats_cache();
+		}
+		
+		return $metadata;
+	}
+
+	/**
 	 * Log a new upload.
 	 */
 	public static function log_upload( $attachment_id ) {
@@ -105,7 +177,7 @@ class Nexura_Upload_Activity_Logger {
 				'user_id'       => get_current_user_id(),
 				'attachment_id' => $attachment_id,
 				'file_name'     => basename( $file ),
-				'file_size'     => filesize( $file ),
+				'file_size'     => self::calculate_attachment_disk_usage( $attachment_id ),
 				'file_type'     => (string) $mime_type,
 				'category'      => self::get_category( $mime_type ),
 				'upload_date'   => current_time( 'mysql' ),
@@ -120,11 +192,8 @@ class Nexura_Upload_Activity_Logger {
 	 * Clear the storage stats transient cache for all users.
 	 */
 	public static function clear_stats_cache() {
-		global $wpdb;
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient_nexura_storage_stats%'" );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient_timeout_nexura_storage_stats%'" );
+		$version = (int) get_option( 'nexura_stats_cache_version', 1 );
+		update_option( 'nexura_stats_cache_version', $version + 1 );
 	}
 
 	/**
@@ -179,28 +248,38 @@ class Nexura_Upload_Activity_Logger {
 	}
 
 	/**
-	 * Sync existing media items into the logs table (Runs once if table is empty).
+	 * WP-Cron callback to sync existing media items into the logs table in the background.
 	 */
-	public static function sync_existing_media() {
+	public static function sync_existing_media_event() {
 		global $wpdb;
 		$table_name = $wpdb->prefix . 'nexura_upload_logs';
 		
 		if ( get_option( 'nexura_sync_complete' ) ) {
+			update_option( 'nexura_sync_status', 'complete' );
 			return;
 		}
 
-		$offset = (int) get_option( 'nexura_sync_offset', 0 );
-		$batch_size = 500;
+		update_option( 'nexura_sync_status', 'running' );
 
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		// Calculate total if not set
+		if ( ! get_option( 'nexura_sync_total' ) ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$total = (int) $wpdb->get_var( "SELECT COUNT(ID) FROM {$wpdb->posts} WHERE post_type = 'attachment'" );
+			update_option( 'nexura_sync_total', $total );
+		}
+
+		$processed  = (int) get_option( 'nexura_sync_processed', 0 );
+		$batch_size = 100; // Smaller batch for background cron to prevent timeout
+
+		// Fetch attachments that are not yet logged
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$attachments = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT p.ID as attachment_id, p.post_author as user_id, p.post_mime_type, p.post_date as upload_date, pm.meta_value as file_path 
+				"SELECT p.ID as attachment_id, p.post_author as user_id, p.post_mime_type, p.post_date as upload_date
 				 FROM {$wpdb->posts} p 
-				 LEFT JOIN {$wpdb->postmeta} pm ON p.ID = pm.post_id AND pm.meta_key = '_wp_attached_file' 
-				 WHERE p.post_type = 'attachment'
-				 LIMIT %d, %d",
-				$offset,
+				 LEFT JOIN {$table_name} log ON p.ID = log.attachment_id 
+				 WHERE p.post_type = 'attachment' AND log.id IS NULL
+				 LIMIT %d",
 				$batch_size
 			),
 			ARRAY_A
@@ -208,50 +287,40 @@ class Nexura_Upload_Activity_Logger {
 		
 		if ( empty( $attachments ) ) {
 			update_option( 'nexura_sync_complete', 1 );
+			update_option( 'nexura_sync_status', 'complete' );
 			return;
 		}
 
-		update_option( 'nexura_sync_offset', $offset + $batch_size );
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$existing_ids_raw = $wpdb->get_col( "SELECT attachment_id FROM `{$table_name}`" );
-		$existing_ids = array_map( 'intval', $existing_ids_raw );
-
-		$upload_dir = wp_upload_dir();
-		$basedir    = $upload_dir['basedir'];
-		
 		foreach ( $attachments as $att ) {
-			if ( in_array( (int) $att['attachment_id'], $existing_ids, true ) ) {
-				continue;
-			}
-
-			$file_path = $att['file_path'];
-			$full_path = $basedir . '/' . $file_path;
-			
-			$file_size = 0;
-			if ( $file_path && file_exists( $full_path ) ) {
-				$file_size = filesize( $full_path );
-			}
-			
+			$file_size = self::calculate_attachment_disk_usage( (int) $att['attachment_id'] );
 			$category  = self::get_category( $att['post_mime_type'] );
+			
+			// Try to get basename from attached file path
+			$file_path = get_attached_file( (int) $att['attachment_id'] );
 			$file_name = basename( $file_path ? $file_path : 'unknown' );
 			$user_id   = $att['user_id'] ? (int) $att['user_id'] : 1;
 			
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			$wpdb->insert(
-				$table_name,
-				array(
-					'user_id'       => $user_id,
-					'attachment_id' => (int) $att['attachment_id'],
-					'file_name'     => $file_name,
-					'file_size'     => $file_size,
-					'file_type'     => (string) $att['post_mime_type'],
-					'category'      => $category,
-					'upload_date'   => $att['upload_date'],
-				),
-				array( '%d', '%d', '%s', '%d', '%s', '%s', '%s' )
-			);
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+			$wpdb->query( $wpdb->prepare(
+				"INSERT INTO {$table_name} (user_id, attachment_id, file_name, file_size, file_type, category, upload_date) 
+				 VALUES (%d, %d, %s, %d, %s, %s, %s)
+				 ON DUPLICATE KEY UPDATE file_size = VALUES(file_size)",
+				$user_id,
+				(int) $att['attachment_id'],
+				$file_name,
+				$file_size,
+				(string) $att['post_mime_type'],
+				$category,
+				$att['upload_date']
+			) );
+			
+			$processed++;
 		}
+
+		update_option( 'nexura_sync_processed', $processed );
+		
+		// Schedule next batch immediately
+		wp_schedule_single_event( time(), 'nexura_sync_media_event' );
 	}
 
 	/**
@@ -261,11 +330,14 @@ class Nexura_Upload_Activity_Logger {
 		global $wpdb;
 		$table_name = $wpdb->prefix . 'nexura_upload_logs';
 		
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		$wpdb->query( "TRUNCATE TABLE `{$table_name}`" );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$wpdb->query( "DELETE FROM `{$table_name}`" );
 		
 		delete_option( 'nexura_sync_complete' );
 		delete_option( 'nexura_sync_offset' );
+		delete_option( 'nexura_sync_status' );
+		delete_option( 'nexura_sync_total' );
+		delete_option( 'nexura_sync_processed' );
 		
 		self::clear_stats_cache();
 	}
@@ -312,7 +384,9 @@ class Nexura_Upload_Activity_Logger {
 	 * @return array
 	 */
 	public static function get_storage_stats( $user_id = null ) {
-		$cache_key = 'nexura_storage_stats' . ( $user_id ? '_' . $user_id : '' );
+		$version = (int) get_option( 'nexura_stats_cache_version', 1 );
+		$cache_key = 'nexura_storage_stats_' . $version . ( $user_id ? '_' . $user_id : '' );
+		
 		$cached = get_transient( $cache_key );
 		if ( false !== $cached ) {
 			return $cached;
@@ -337,7 +411,10 @@ class Nexura_Upload_Activity_Logger {
 		$total_count = (int) $wpdb->get_var( "SELECT COUNT(id) FROM `{$safe_table}` {$where}" );
 		
 		if ( ! get_option( 'nexura_sync_complete' ) && ! $user_id ) {
-			self::sync_existing_media();
+			if ( ! wp_next_scheduled( 'nexura_sync_media_event' ) ) {
+				update_option( 'nexura_sync_status', 'pending' );
+				wp_schedule_single_event( time(), 'nexura_sync_media_event' );
+			}
 		}
 
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter

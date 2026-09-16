@@ -38,3 +38,4 @@ $nexura_is_installed = file_exists( WP_PLUGIN_DIR . '/' . $nexura_plugin_path );
 		</button>
 	<?php endif; ?>
 </div>
+

@@ -18,7 +18,7 @@ $nexura_size_options = array(
 	'2G'    => __( '2 GB', 'nexura-upload-limits-manager' ),
 	'5G'    => __( '5 GB', 'nexura-upload-limits-manager' ),
 	'10G'   => __( '10 GB', 'nexura-upload-limits-manager' ),
-	'1024G' => __( 'Unlimited', 'nexura-upload-limits-manager' ),
+	'Unlimited' => __( 'Unlimited', 'nexura-upload-limits-manager' ),
 );
 
 $nexura_quota_options = array(
