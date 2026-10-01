@@ -22,7 +22,7 @@ $NEXURA_wa_url = "https://wa.me/8801732593040?text=" . $NEXURA_wa_message;
             <div style="background: #eff6ff; width: 56px; height: 56px; border-radius: 14px; display: flex; align-items: center; justify-content: center; font-size: 28px; margin-bottom: 25px; color: #3b82f6;">🚀</div>
             <h3 style="color: #0f172a; font-size: 22px; margin-top: 0; margin-bottom: 8px;"><?php esc_html_e( 'Bypass Server Limits', 'nexura-upload-limits-manager' ); ?></h3>
             <h4 style="color: #3b82f6; font-size: 13px; font-weight: 600; margin-top: 0; margin-bottom: 15px; text-transform: uppercase; letter-spacing: 1px;"><?php esc_html_e( 'Increase Max Upload Size', 'nexura-upload-limits-manager' ); ?></h4>
-            <p style="color: #64748b; font-size: 15px; line-height: 1.7; margin-bottom: 0;"><?php echo wp_kses_post( __( 'Go to the <strong>Global Limit</strong> tab to instantly increase your upload limits without touching php.ini or .htaccess. Ensure large videos and files are uploaded flawlessly.', 'nexura-upload-limits-manager' ) ); ?></p>
+            <p style="color: #64748b; font-size: 15px; line-height: 1.7; margin-bottom: 0;"><?php echo wp_kses_post( __( 'Go to the <strong>Global Limit</strong> tab to set the upload size, memory, and execution time. When the server allows it, the plugin writes those values to <strong>.htaccess</strong> or <strong>.user.ini</strong>.', 'nexura-upload-limits-manager' ) ); ?></p>
         </div>
         
         <!-- Card 2 -->

@@ -46,23 +46,25 @@ class Nexura_Upload_Manager_Admin {
 	 */
 	public function enqueue_assets( $hook ) {
 
-		// --- Global: upload badge on ALL admin pages (media uploader) ---
-		wp_enqueue_script(
-			'nexura-upload-notice',
-			NEXURA_UPLOAD_MANAGER_URL . 'assets/js/upload-notice.js',
-			array( 'jquery' ),
-			NEXURA_UPLOAD_MANAGER_VERSION,
-			true
-		);
-		wp_localize_script(
-			'nexura-upload-notice',
-			'nexura_upload_notice',
-			array(
-				'settings_url'  => admin_url( 'admin.php?page=nexura-upload-manager&tab=global' ),
-				'label_btn'     => esc_html__( 'Increase Limit', 'nexura-upload-limits-manager' ),
-				'label_tooltip' => esc_html__( 'Click to increase your maximum upload file size', 'nexura-upload-limits-manager' ),
-			)
-		);
+		// --- Global: upload badge on admin pages for users who can change the limit ---
+		if ( current_user_can( 'manage_options' ) ) {
+			wp_enqueue_script(
+				'nexura-upload-notice',
+				NEXURA_UPLOAD_MANAGER_URL . 'assets/js/upload-notice.js',
+				array( 'jquery' ),
+				NEXURA_UPLOAD_MANAGER_VERSION,
+				true
+			);
+			wp_localize_script(
+				'nexura-upload-notice',
+				'nexura_upload_notice',
+				array(
+					'settings_url'  => admin_url( 'admin.php?page=nexura-upload-manager&tab=global' ),
+					'label_btn'     => esc_html__( 'Increase Limit', 'nexura-upload-limits-manager' ),
+					'label_tooltip' => esc_html__( 'Click to increase your maximum upload file size', 'nexura-upload-limits-manager' ),
+				)
+			);
+		}
 
 		// --- Plugin page only: Chart.js, CSS, admin.js ---
 		if ( 'toplevel_page_nexura-upload-manager' !== $hook ) {
@@ -109,22 +111,11 @@ class Nexura_Upload_Manager_Admin {
 	 * Render Dashboard Widget.
 	 */
 	public function render_dashboard_widget() {
-		$user = wp_get_current_user();
-		$role_quotas = get_option( 'nexura_role_storage_quotas', array() );
-		$max_quota_bytes = 0;
-		$quota_display = 'Unlimited';
-		$has_quota = false;
-
-		foreach ( (array) $user->roles as $role ) {
-			if ( ! empty( $role_quotas[ $role ] ) && $role_quotas[ $role ] !== 'Unlimited' ) {
-				$quota_bytes = wp_convert_hr_to_bytes( $role_quotas[ $role ] );
-				if ( $quota_bytes > $max_quota_bytes ) {
-					$max_quota_bytes = $quota_bytes;
-					$quota_display = $role_quotas[ $role ];
-				}
-				$has_quota = true;
-			}
-		}
+		$user  = wp_get_current_user();
+		$state = Nexura_Upload_Manager_Limits::get_user_quota_state( $user->ID );
+		$max_quota_bytes = (int) $state['bytes'];
+		$quota_display   = $state['label'];
+		$has_quota       = ! empty( $state['enforced'] );
 
 		if ( ! $has_quota ) {
 			echo '<p>' . esc_html__( 'You have unlimited storage quota.', 'nexura-upload-limits-manager' ) . '</p>';
@@ -215,14 +206,25 @@ class Nexura_Upload_Manager_Admin {
 		$user_id = isset( $_POST['user_id'] ) ? intval( $_POST['user_id'] ) : 0;
 		$quota   = isset( $_POST['quota'] ) ? sanitize_text_field( wp_unslash( $_POST['quota'] ) ) : '';
 
-		if ( ! $user_id ) {
+		if ( ! $user_id || ! get_userdata( $user_id ) ) {
 			wp_send_json_error( array( 'message' => 'Invalid user ID' ) );
 		}
 
-		if ( empty( $quota ) || $quota === 'Default' ) {
+		if ( empty( $quota ) || 'Default' === $quota ) {
 			delete_user_meta( $user_id, 'nexura_custom_storage_quota' );
 		} else {
-			update_user_meta( $user_id, 'nexura_custom_storage_quota', $quota );
+			$clean = Nexura_Upload_Manager_Limits::sanitize_size_value( $quota, false );
+			if ( '' === $clean ) {
+				wp_send_json_error( array( 'message' => 'Enter a size like 500M or 5GB, or Unlimited.' ) );
+			}
+			if ( 'Unlimited' !== $clean ) {
+				$quota_bytes = wp_convert_hr_to_bytes( $clean );
+				$disk_total  = function_exists( 'disk_total_space' ) ? @disk_total_space( ABSPATH ) : false;
+				if ( $disk_total && $quota_bytes > $disk_total ) {
+					wp_send_json_error( array( 'message' => 'Quota cannot exceed total hosting storage.' ) );
+				}
+			}
+			update_user_meta( $user_id, 'nexura_custom_storage_quota', $clean );
 		}
 
 		wp_send_json_success( array( 'message' => 'Quota saved successfully' ) );
@@ -233,6 +235,10 @@ class Nexura_Upload_Manager_Admin {
 	 */
 	public function process_actions() {
 		if ( ! isset( $_GET['page'] ) || $_GET['page'] !== 'nexura-upload-manager' ) {
+			return;
+		}
+
+		if ( ! current_user_can( 'manage_options' ) ) {
 			return;
 		}
 

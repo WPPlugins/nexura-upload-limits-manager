@@ -30,13 +30,29 @@ class Nexura_Upload_Manager_Limits {
 			$exec_time    = isset( $_POST['max_execution_time'] ) ? intval( wp_unslash( $_POST['max_execution_time'] ) ) : 120;
 			$memory_limit = isset( $_POST['memory_limit'] ) ? sanitize_text_field( wp_unslash( $_POST['memory_limit'] ) ) : '512M';
 
+			$allowed_global = array( '10M', '20M', '40M', '64M', '128M', '256M', '512M', '1G', '2G', '5G', '10G', 'Unlimited' );
+			$allowed_memory = array( '128M', '256M', '512M', '1024M', '2048M', '4096M', '-1' );
+
+			if ( ! in_array( $global_limit, $allowed_global, true ) || ! in_array( $memory_limit, $allowed_memory, true ) ) {
+				add_settings_error( 'nexura_upload_messages', 'nexura_upload_message_error', __( 'Invalid upload or memory limit.', 'nexura-upload-limits-manager' ), 'error' );
+				return;
+			}
+
 			if ( $exec_time < 30 ) {
 				$exec_time = 30;
+			}
+			if ( $exec_time > 86400 ) {
+				$exec_time = 86400;
 			}
 
 			update_option( 'nexura_global_upload_limit', $global_limit );
 			update_option( 'nexura_max_execution_time', $exec_time );
 			update_option( 'nexura_memory_limit', $memory_limit );
+
+			if ( is_multisite() && ! is_super_admin() ) {
+				add_settings_error( 'nexura_upload_messages', 'nexura_upload_message', __( 'Global settings saved for this site. Only a network super admin can change server PHP files.', 'nexura-upload-limits-manager' ), 'updated' );
+				return;
+			}
 
 			$config_success = self::write_server_config( $global_limit, $exec_time, $memory_limit );
 
@@ -54,10 +70,20 @@ class Nexura_Upload_Manager_Limits {
 
 			foreach ( $roles as $role_key => $role_info ) {
 				if ( isset( $_POST[ 'role_limit_' . $role_key ] ) ) {
-					$role_limits[ $role_key ] = sanitize_text_field( wp_unslash( $_POST[ 'role_limit_' . $role_key ] ) );
+					$clean_limit = self::sanitize_size_value( sanitize_text_field( wp_unslash( $_POST[ 'role_limit_' . $role_key ] ) ), true );
+					if ( '' === $clean_limit ) {
+						add_settings_error( 'nexura_upload_messages', 'nexura_upload_message_error', __( 'Invalid role upload limit.', 'nexura-upload-limits-manager' ), 'error' );
+						return;
+					}
+					$role_limits[ $role_key ] = $clean_limit;
 				}
 				if ( isset( $_POST[ 'role_quota_' . $role_key ] ) ) {
-					$role_quotas[ $role_key ] = sanitize_text_field( wp_unslash( $_POST[ 'role_quota_' . $role_key ] ) );
+					$clean_quota = self::sanitize_size_value( sanitize_text_field( wp_unslash( $_POST[ 'role_quota_' . $role_key ] ) ), true );
+					if ( '' === $clean_quota ) {
+						add_settings_error( 'nexura_upload_messages', 'nexura_upload_message_error', __( 'Invalid role storage quota.', 'nexura-upload-limits-manager' ), 'error' );
+						return;
+					}
+					$role_quotas[ $role_key ] = $clean_quota;
 				}
 			}
 
@@ -129,8 +155,8 @@ class Nexura_Upload_Manager_Limits {
 			}
 		}
 
-		// Fallback to global limit if set
-		$global_limit = get_option( 'nexura_global_upload_limit' );
+		// Fallback to the saved global limit. An unsaved option keeps WordPress's own limit.
+		$global_limit = get_option( 'nexura_global_upload_limit', '' );
 		if ( ! empty( $global_limit ) && $global_limit !== 'Default' ) {
 			if ( $global_limit === 'Unlimited' ) {
 				return PHP_INT_MAX;
@@ -139,6 +165,22 @@ class Nexura_Upload_Manager_Limits {
 		}
 
 		return 0;
+	}
+
+	/**
+	 * Per-file cap used by the chunk uploader.
+	 *
+	 * When no plugin limit is saved, this falls back to WordPress's current max so chunking cannot skip it.
+	 *
+	 * @param int $user_id Optional user ID.
+	 * @return int
+	 */
+	public static function get_enforced_per_file_limit( $user_id = 0 ) {
+		$limit = self::get_effective_per_file_limit( $user_id );
+		if ( $limit <= 0 ) {
+			$limit = (int) wp_max_upload_size();
+		}
+		return $limit;
 	}
 
 	/**
@@ -182,48 +224,133 @@ class Nexura_Upload_Manager_Limits {
 	}
 
 	/**
-	 * Get the storage quota for a specific user in bytes.
+	 * Normalize a size string from settings or the user-quota field.
 	 *
-	 * @param int $user_id
-	 * @return int 0 if unlimited or no quota, otherwise quota in bytes.
+	 * Accepts 500M, 5G, 5GB, Unlimited, and Default.
+	 *
+	 * @param string $value         Raw value.
+	 * @param bool   $allow_default Whether Default is valid.
+	 * @return string Clean value, or an empty string when invalid.
 	 */
-	public static function get_user_quota( $user_id ) {
-		$user = get_userdata( $user_id );
-		if ( ! $user ) {
-			return 0;
+	public static function sanitize_size_value( $value, $allow_default = false ) {
+		$value = strtoupper( preg_replace( '/\s+/', '', trim( (string) $value ) ) );
+
+		if ( $allow_default && ( '' === $value || 'DEFAULT' === $value ) ) {
+			return 'Default';
+		}
+		if ( 'UNLIMITED' === $value ) {
+			return 'Unlimited';
+		}
+		if ( ! preg_match( '/^(\d+)(KB|MB|GB|TB|K|M|G|T)$/', $value, $matches ) ) {
+			return '';
 		}
 
-		// Check if custom user quota is set
+		$number = (int) $matches[1];
+		if ( $number <= 0 || $number > 1048576 ) {
+			return '';
+		}
+
+		$unit = $matches[2];
+		$map  = array(
+			'KB' => 'K',
+			'MB' => 'M',
+			'GB' => 'G',
+			'TB' => 'T',
+		);
+		if ( isset( $map[ $unit ] ) ) {
+			$unit = $map[ $unit ];
+		}
+
+		return $number . $unit;
+	}
+
+	/**
+	 * Resolve the storage quota that applies to a user.
+	 *
+	 * A custom quota overrides roles. If any role is Unlimited, that wins over numeric role quotas.
+	 *
+	 * @param int $user_id User ID.
+	 * @return array{bytes:int,label:string,enforced:bool}
+	 */
+	public static function get_user_quota_state( $user_id ) {
+		$unlimited = array(
+			'bytes'    => 0,
+			'label'    => 'Unlimited',
+			'enforced' => false,
+		);
+
+		$user = get_userdata( $user_id );
+		if ( ! $user ) {
+			return $unlimited;
+		}
+
 		$custom_quota = get_user_meta( $user_id, 'nexura_custom_storage_quota', true );
-		if ( ! empty( $custom_quota ) && $custom_quota !== 'Default' ) {
-			if ( $custom_quota === 'Unlimited' ) {
-				return 0; // 0 represents unlimited quota in our logic
+		if ( ! empty( $custom_quota ) && 'Default' !== $custom_quota ) {
+			if ( 'Unlimited' === $custom_quota ) {
+				return $unlimited;
 			}
-			return wp_convert_hr_to_bytes( $custom_quota );
+			$custom_bytes = wp_convert_hr_to_bytes( $custom_quota );
+			if ( $custom_bytes > 0 ) {
+				return array(
+					'bytes'    => $custom_bytes,
+					'label'    => $custom_quota,
+					'enforced' => true,
+				);
+			}
 		}
 
 		$role_quotas = get_option( 'nexura_role_storage_quotas', array() );
-		$max_quota_bytes = 0;
-		$has_role_quota = false;
+		$max_bytes   = 0;
+		$max_label   = '';
+		$saw_quota   = false;
 
 		foreach ( (array) $user->roles as $role ) {
-			if ( ! empty( $role_quotas[ $role ] ) && $role_quotas[ $role ] !== 'Unlimited' ) {
-				$quota_bytes = wp_convert_hr_to_bytes( $role_quotas[ $role ] );
-				if ( $quota_bytes > $max_quota_bytes ) {
-					$max_quota_bytes = $quota_bytes;
-				}
-				$has_role_quota = true;
+			if ( empty( $role_quotas[ $role ] ) || 'Default' === $role_quotas[ $role ] ) {
+				continue;
 			}
+			if ( 'Unlimited' === $role_quotas[ $role ] ) {
+				return $unlimited;
+			}
+			$quota_bytes = wp_convert_hr_to_bytes( $role_quotas[ $role ] );
+			if ( $quota_bytes > $max_bytes ) {
+				$max_bytes = $quota_bytes;
+				$max_label = $role_quotas[ $role ];
+			}
+			$saw_quota = true;
 		}
 
-		return $has_role_quota ? $max_quota_bytes : 0;
+		if ( $saw_quota && $max_bytes > 0 ) {
+			return array(
+				'bytes'    => $max_bytes,
+				'label'    => $max_label,
+				'enforced' => true,
+			);
+		}
+
+		return $unlimited;
+	}
+
+	/**
+	 * Get the storage quota for a specific user in bytes.
+	 *
+	 * @param int $user_id User ID.
+	 * @return int 0 if unlimited or no quota, otherwise quota in bytes.
+	 */
+	public static function get_user_quota( $user_id ) {
+		$state = self::get_user_quota_state( $user_id );
+		return $state['enforced'] ? (int) $state['bytes'] : 0;
 	}
 
 	/**
 	 * Check storage quota before upload.
 	 */
 	public static function check_storage_quota( $file ) {
-		if ( ! is_user_logged_in() || isset( $file['error'] ) ) {
+		if ( ! is_user_logged_in() ) {
+			return $file;
+		}
+
+		// $_FILES always includes an error key. 0 means the upload itself succeeded.
+		if ( ! empty( $file['error'] ) ) {
 			return $file;
 		}
 
@@ -241,34 +368,11 @@ class Nexura_Upload_Manager_Limits {
 			}
 		}
 
-		$user = wp_get_current_user();
-		
-		// Check custom user quota first
-		$custom_quota = get_user_meta( $user->ID, 'nexura_custom_storage_quota', true );
-		$has_role_quota = false;
-		$max_quota_bytes = 0;
-		
-		if ( ! empty( $custom_quota ) && $custom_quota !== 'Default' ) {
-			if ( $custom_quota === 'Unlimited' ) {
-				$has_role_quota = false;
-			} else {
-				$has_role_quota = true;
-				$max_quota_bytes = wp_convert_hr_to_bytes( $custom_quota );
-			}
-		} else {
-			$role_quotas = get_option( 'nexura_role_storage_quotas', array() );
-			foreach ( (array) $user->roles as $role ) {
-				if ( ! empty( $role_quotas[ $role ] ) && $role_quotas[ $role ] !== 'Unlimited' ) {
-					$quota_bytes = wp_convert_hr_to_bytes( $role_quotas[ $role ] );
-					if ( $quota_bytes > $max_quota_bytes ) {
-						$max_quota_bytes = $quota_bytes;
-					}
-					$has_role_quota = true;
-				}
-			}
-		}
+		$user  = wp_get_current_user();
+		$state = self::get_user_quota_state( $user->ID );
 
-		if ( $has_role_quota && $max_quota_bytes > 0 ) {
+		if ( $state['enforced'] && $state['bytes'] > 0 ) {
+			$max_quota_bytes = (int) $state['bytes'];
 			require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-activity-logger.php';
 			$current_usage = Nexura_Upload_Activity_Logger::get_user_storage_usage( $user->ID );
 			$incoming_size = isset( $file['size'] ) ? (int) $file['size'] : 0;
@@ -318,12 +422,16 @@ class Nexura_Upload_Manager_Limits {
 			return false;
 		}
 
-		$home_path = get_home_path();
-		$success = true;
+		if ( is_multisite() && ! is_super_admin() ) {
+			return false;
+		}
 
-		// Clean invalid values
-		$is_valid_upload = ! empty( $upload_limit ) && $upload_limit !== 'Default';
-		$is_valid_memory = ! empty( $memory_limit ) && $memory_limit !== 'Default';
+		$home_path = get_home_path();
+
+		// Only write values that match the settings allowlist.
+		$is_valid_upload = ( 'Unlimited' === $upload_limit || (bool) preg_match( '/^\d+(K|M|G|T)$/', (string) $upload_limit ) );
+		$is_valid_memory = ( '-1' === (string) $memory_limit || (bool) preg_match( '/^\d+(K|M|G)$/', (string) $memory_limit ) );
+		$exec_time       = (int) $exec_time;
 
 		// Calculate post_max_size
 		$post_max_size = $upload_limit;
@@ -342,7 +450,9 @@ class Nexura_Upload_Manager_Limits {
 		}
 
 		// Check if PHP is running as an Apache module (otherwise php_value in .htaccess causes 500 Error)
-		$is_apache_mod = ( strpos( php_sapi_name(), 'apache' ) !== false );
+		$is_apache_mod  = ( strpos( php_sapi_name(), 'apache' ) !== false );
+		$htaccess_ok    = ! $is_apache_mod;
+		$user_ini_ok    = false;
 
 		if ( $is_apache_mod ) {
 			// .htaccess (Apache)
@@ -374,12 +484,9 @@ class Nexura_Upload_Manager_Limits {
 			}
 			
 			if ( $wp_filesystem->is_writable( $htaccess_file ) || ( ! $wp_filesystem->exists( $htaccess_file ) && $wp_filesystem->is_writable( $home_path ) ) ) {
-				$write_result = $wp_filesystem->put_contents( $htaccess_file, rtrim( $content ) . $htaccess_rules );
-				if ( ! $write_result ) {
-					$success = false;
-				}
+				$htaccess_ok = (bool) $wp_filesystem->put_contents( $htaccess_file, rtrim( $content ) . $htaccess_rules );
 			} else {
-				$success = false;
+				$htaccess_ok = false;
 			}
 		}
 
@@ -413,15 +520,15 @@ class Nexura_Upload_Manager_Limits {
 		}
 		
 		if ( $wp_filesystem->is_writable( $user_ini_file ) || ( ! $wp_filesystem->exists( $user_ini_file ) && $wp_filesystem->is_writable( $home_path ) ) ) {
-			$write_result = $wp_filesystem->put_contents( $user_ini_file, rtrim( $content_ini ) . $user_ini_rules );
-			if ( ! $write_result ) {
-				$success = false;
-			}
-		} else {
-			$success = false;
+			$user_ini_ok = (bool) $wp_filesystem->put_contents( $user_ini_file, rtrim( $content_ini ) . $user_ini_rules );
 		}
 
-		return $success;
+		// Apache module: .htaccess is what PHP actually reads. .user.ini is best-effort.
+		if ( $is_apache_mod ) {
+			return $htaccess_ok;
+		}
+
+		return $user_ini_ok;
 	}
 
 	/**

@@ -42,7 +42,7 @@ $nexura_quota_options = array(
 			<tr>
 				<th><?php esc_html_e( 'Role', 'nexura-upload-limits-manager' ); ?></th>
 				<th><?php esc_html_e( 'Display Name', 'nexura-upload-limits-manager' ); ?></th>
-				<th style="width: 200px;"><?php esc_html_e( 'Upload Limit (MB)', 'nexura-upload-limits-manager' ); ?></th>
+				<th style="width: 200px;"><?php esc_html_e( 'Upload Limit', 'nexura-upload-limits-manager' ); ?></th>
 				<th style="width: 200px;"><?php esc_html_e( 'Total Storage Quota', 'nexura-upload-limits-manager' ); ?></th>
 			</tr>
 		</thead>

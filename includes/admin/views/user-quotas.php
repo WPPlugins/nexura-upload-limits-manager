@@ -31,8 +31,6 @@ foreach ( $nexura_users_with_quotas as $nexura_uid ) {
 		);
 	}
 }
-
-$nexura_role_quotas = get_option( 'nexura_role_storage_quotas', array() );
 ?>
 
 <div class="nexura-dashboard-header">
@@ -73,37 +71,20 @@ $nexura_role_quotas = get_option( 'nexura_role_storage_quotas', array() );
             $nexura_user = get_userdata( $nexura_usage['user_id'] );
             if ( ! $nexura_user ) continue;
 
-            $nexura_max_quota_bytes = 0;
-            $nexura_quota_display = 'Unlimited';
-            $nexura_has_quota = false;
-            $nexura_role_names = implode( ', ', $nexura_user->roles );
-
-            foreach ( (array) $nexura_user->roles as $role ) {
-                if ( ! empty( $nexura_role_quotas[ $role ] ) && $nexura_role_quotas[ $role ] !== 'Unlimited' ) {
-                    $nexura_quota_bytes = wp_convert_hr_to_bytes( $nexura_role_quotas[ $role ] );
-                    if ( $nexura_quota_bytes > $nexura_max_quota_bytes ) {
-                        $nexura_max_quota_bytes = $nexura_quota_bytes;
-                        $nexura_quota_display = $nexura_role_quotas[ $role ];
-                    }
-                    $nexura_has_quota = true;
-                }
-            }
+            $nexura_state           = Nexura_Upload_Manager_Limits::get_user_quota_state( $nexura_user->ID );
+            $nexura_usage['total_used'] = Nexura_Upload_Activity_Logger::get_user_storage_usage( $nexura_user->ID );
+            $nexura_max_quota_bytes = (int) $nexura_state['bytes'];
+            $nexura_quota_display   = $nexura_state['label'];
+            $nexura_has_quota       = ! empty( $nexura_state['enforced'] );
+            $nexura_role_names      = implode( ', ', $nexura_user->roles );
 
             $nexura_custom_quota = get_user_meta( $nexura_user->ID, 'nexura_custom_storage_quota', true );
-            $nexura_input_val = '';
-            $nexura_is_custom = false;
+            $nexura_input_val    = '';
+            $nexura_is_custom    = false;
 
             if ( ! empty( $nexura_custom_quota ) && $nexura_custom_quota !== 'Default' ) {
                 $nexura_input_val = $nexura_custom_quota;
                 $nexura_is_custom = true;
-                if ( $nexura_custom_quota === 'Unlimited' ) {
-                    $nexura_has_quota = false;
-                    $nexura_quota_display = 'Unlimited';
-                } else {
-                    $nexura_max_quota_bytes = wp_convert_hr_to_bytes( $nexura_custom_quota );
-                    $nexura_quota_display = $nexura_custom_quota;
-                    $nexura_has_quota = true;
-                }
             }
 
             $nexura_percentage = 0;

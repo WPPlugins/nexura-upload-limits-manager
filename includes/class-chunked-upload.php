@@ -24,8 +24,9 @@ class Nexura_Chunked_Upload {
 		// Modify plupload default settings to enable chunking
 		add_filter( 'plupload_default_settings', array( __CLASS__, 'enable_chunking' ) );
 		
-		// Enqueue JS for session_id and total_size injection
+		// Enqueue JS for session_id and total_size injection.
 		add_action( 'admin_enqueue_scripts', array( __CLASS__, 'enqueue_scripts' ) );
+		add_action( 'wp_enqueue_media', array( __CLASS__, 'enqueue_scripts' ) );
 		
 		// Garbage collection event
 		add_action( 'nexura_chunk_cleanup_event', array( __CLASS__, 'cleanup_temp_chunks' ) );
@@ -34,12 +35,11 @@ class Nexura_Chunked_Upload {
 	/**
 	 * Enqueue admin scripts for Plupload modification.
 	 */
-	public static function enqueue_scripts( $hook ) {
-		// Only enqueue where media uploader might be used
+	public static function enqueue_scripts() {
 		wp_enqueue_script(
 			'nexura-chunk-init',
 			NEXURA_UPLOAD_MANAGER_URL . 'assets/js/nexura-chunk-init.js',
-			array( 'jquery' ),
+			array( 'jquery', 'wp-plupload' ),
 			NEXURA_UPLOAD_MANAGER_VERSION,
 			true
 		);
@@ -52,16 +52,34 @@ class Nexura_Chunked_Upload {
 	 * @return array
 	 */
 	public static function enable_chunking( $settings ) {
-		// Set chunk size to 5MB.
-		$settings['chunk_size'] = '5mb';
-		
-		// Ensure max_file_size is large enough to prevent plupload from blocking large files before chunking.
-		$settings['max_file_size'] = '10000000000b'; // ~10GB string representation for Plupload
-		
-		// Enable automatic retries for failed chunks
+		$settings['chunk_size']  = self::get_chunk_size_bytes() . 'b';
 		$settings['max_retries'] = 3;
-		
+
+		if ( class_exists( 'Nexura_Upload_Manager_Limits' ) ) {
+			$limit = Nexura_Upload_Manager_Limits::get_enforced_per_file_limit();
+			if ( PHP_INT_MAX === $limit ) {
+				$settings['max_file_size'] = '1024gb';
+			} elseif ( $limit > 0 ) {
+				$settings['max_file_size'] = $limit . 'b';
+			}
+		}
+
 		return $settings;
+	}
+
+	/**
+	 * Chunk size that fits under post_max_size, capped at 5MB.
+	 *
+	 * @return int
+	 */
+	private static function get_chunk_size_bytes() {
+		$target   = 5 * MB_IN_BYTES;
+		$post_max = wp_convert_hr_to_bytes( ini_get( 'post_max_size' ) );
+		if ( $post_max > 0 ) {
+			$safe   = (int) floor( $post_max * 0.75 );
+			$target = min( $target, max( 102400, $safe ) );
+		}
+		return (int) $target;
 	}
 
 	/**
@@ -119,7 +137,7 @@ class Nexura_Chunked_Upload {
 		if ( ! class_exists( 'Nexura_Upload_Manager_Limits' ) ) {
 			require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-upload-limits.php';
 		}
-		$effective_limit = Nexura_Upload_Manager_Limits::get_effective_per_file_limit( $user_id );
+		$effective_limit = Nexura_Upload_Manager_Limits::get_enforced_per_file_limit( $user_id );
 		if ( $effective_limit > 0 && $total_size > $effective_limit ) {
 			wp_send_json_error( array( 'message' => sprintf( 'File size exceeds your per-file upload limit (%s).', size_format( $effective_limit ) ) ) );
 		}
@@ -150,7 +168,10 @@ class Nexura_Chunked_Upload {
 		if ( ! $session ) {
 			$lock_name = 'nexura_quota_' . $user_id;
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			$wpdb->query( $wpdb->prepare( "SELECT GET_LOCK(%s, 10)", $lock_name ) );
+			$got_lock = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 10)', $lock_name ) );
+			if ( '1' !== (string) $got_lock ) {
+				wp_send_json_error( array( 'message' => 'Upload is busy. Please retry.' ) );
+			}
 
 			// Re-check session inside lock to prevent race condition
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
@@ -207,22 +228,10 @@ class Nexura_Chunked_Upload {
 						wp_send_json_error( array( 'message' => 'Upload session invalid or expired.' ) );
 					}
 				} else {
-					// Atomic quota check: Re-verify usage AFTER insert to prevent race condition bypass
+					// Atomic quota check: Re-verify usage AFTER insert to prevent race condition bypass.
 					$post_insert_usage = Nexura_Upload_Activity_Logger::get_user_storage_usage( $user_id );
-					$role_quotas = get_option( 'nexura_role_storage_quotas', array() );
-					$max_quota_bytes = 0;
-					foreach ( (array) wp_get_current_user()->roles as $role ) {
-						if ( ! empty( $role_quotas[ $role ] ) && $role_quotas[ $role ] !== 'Unlimited' ) {
-							$quota_bytes = wp_convert_hr_to_bytes( $role_quotas[ $role ] );
-							if ( $quota_bytes > $max_quota_bytes ) {
-								$max_quota_bytes = $quota_bytes;
-							}
-						}
-					}
-					$custom_quota = get_user_meta( $user_id, 'nexura_custom_storage_quota', true );
-					if ( ! empty( $custom_quota ) && $custom_quota !== 'Default' ) {
-						$max_quota_bytes = wp_convert_hr_to_bytes( $custom_quota );
-					}
+					$quota_state       = Nexura_Upload_Manager_Limits::get_user_quota_state( $user_id );
+					$max_quota_bytes   = ( ! empty( $quota_state['enforced'] ) ) ? (int) $quota_state['bytes'] : 0;
 					if ( $max_quota_bytes > 0 && $post_insert_usage > $max_quota_bytes ) {
 						// Rollback
 						// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
@@ -246,23 +255,18 @@ class Nexura_Chunked_Upload {
 			$wpdb->query( $wpdb->prepare( "SELECT RELEASE_LOCK(%s)", $lock_name ) );
 		}
 
-		// Prevent quota bypass by rejecting chunks that exceed expected size exactly
-		if ( (int) $session->received_size + $chunk_size > (int) $session->expected_size ) {
-			wp_send_json_error( array( 'message' => 'Quota bypassed: File size exceeds expected total.' ) );
-		}
-
 		// --------------------------------------------------------
 		// 3. Setup Session Directory
 		// --------------------------------------------------------
-		$upload_dir = wp_upload_dir();
-		$temp_dir   = trailingslashit( $upload_dir['basedir'] ) . 'nexura-temp';
+		$temp_dir = self::get_temp_base_dir();
+		if ( ! $temp_dir ) {
+			wp_send_json_error( array( 'message' => 'Temporary upload directory is not writable.' ) );
+		}
 		$session_dir = $temp_dir . '/' . $session_id;
 		
 		if ( ! file_exists( $session_dir ) ) {
 			wp_mkdir_p( $session_dir );
-			file_put_contents( $session_dir . '/index.php', '<?php // Silence is golden.' );
-			$htaccess_rules = "Require all denied\nOrder allow,deny\nDeny from all";
-			file_put_contents( $session_dir . '/.htaccess', $htaccess_rules );
+			self::protect_dir( $session_dir );
 		}
 
 		$chunk_file = $session_dir . '/' . $chunk . '.part';
@@ -322,18 +326,20 @@ class Nexura_Chunked_Upload {
 		// We use native PHP stream functions instead of WP_Filesystem to prevent memory exhaustion on large files.
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
 		if ( rename( $file_data['tmp_name'], $chunk_file ) ) {
-			// Update received size atomically only if file rename succeeded
+			// Count this chunk only while the running total stays within the reserved size.
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-			$update_result = $wpdb->query( $wpdb->prepare( "UPDATE {$sessions_table} SET received_size = received_size + %d WHERE session_id = %s", $chunk_size, $session_id ) );
-			
-			if ( false === $update_result ) {
-				// DB update failed after file rename! Rollback the lock and the file to prevent inconsistent state
+			$update_result = $wpdb->query( $wpdb->prepare( "UPDATE {$sessions_table} SET received_size = received_size + %d WHERE session_id = %s AND status = 'uploading' AND received_size + %d <= expected_size", $chunk_size, $session_id, $chunk_size ) );
+
+			if ( ! $update_result ) {
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 				$wpdb->delete( $chunks_table, array( 'session_id' => $session_id, 'chunk_index' => $chunk ), array( '%s', '%d' ) );
 				wp_delete_file( $chunk_file );
-				wp_send_json_error( array( 'message' => 'Database update failed. Chunk reverted.' ) );
+				wp_send_json_error( array( 'message' => 'File size exceeds the reserved upload size.' ) );
 			}
-			$session->received_size += $chunk_size;
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+			$session->received_size = (int) $wpdb->get_var( $wpdb->prepare( "SELECT received_size FROM {$sessions_table} WHERE session_id = %s", $session_id ) );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+			$session->expected_size = (int) $wpdb->get_var( $wpdb->prepare( "SELECT expected_size FROM {$sessions_table} WHERE session_id = %s", $session_id ) );
 		} else {
 			// Release the atomic lock so the chunk can be retried
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -360,77 +366,78 @@ class Nexura_Chunked_Upload {
 			}
 
 			$final_temp_file = $session_dir . '/merged_' . $name;
-			
-			// Update status to processing
+
+			// Only one request may merge. Others are told the upload is finishing.
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-			$wpdb->query( $wpdb->prepare( "UPDATE {$sessions_table} SET status = 'processing' WHERE session_id = %s", $session_id ) );
-			
+			$claimed = $wpdb->query( $wpdb->prepare( "UPDATE {$sessions_table} SET status = 'processing' WHERE session_id = %s AND status = 'uploading' AND received_size = expected_size", $session_id ) );
+			if ( ! $claimed ) {
+				wp_send_json_success( array( 'message' => 'Upload is being finalized.' ) );
+			}
+
 			if ( ! defined( 'NEXURA_CURRENT_PROCESSING_SESSION' ) ) {
 				define( 'NEXURA_CURRENT_PROCESSING_SESSION', $session_id );
 			}
-			
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
-			$out = fopen( $final_temp_file, 'wb' );
-			if ( $out ) {
-				for ( $i = 0; $i < $chunks; $i++ ) {
-					// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
-					$in = fopen( $session_dir . '/' . $i . '.part', 'rb' );
-					if ( $in ) {
-						// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread
-						while ( $buff = fread( $in, 4096 ) ) {
-							// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
-							fwrite( $out, $buff );
-						}
-						// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-						fclose( $in );
-					} else {
-						// Error handling if file couldn't be opened despite file_exists check
-						wp_send_json_error( array( 'message' => 'Failed to read chunk during merge.' ) );
-					}
-					wp_delete_file( $session_dir . '/' . $i . '.part' );
-				}
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-				fclose( $out );
-			} else {
-				wp_send_json_error( array( 'message' => 'Failed to create merged file.' ) );
+
+			$merged = self::merge_chunks( $session_dir, $chunks, $final_temp_file );
+			if ( is_wp_error( $merged ) ) {
+				self::reset_session_uploading( $session_id );
+				wp_delete_file( $final_temp_file );
+				wp_send_json_error( array( 'message' => $merged->get_error_message() ) );
 			}
 
-			// Validate final merged file size
-			if ( filesize( $final_temp_file ) !== (int) $session->expected_size ) {
+			$merged_size = file_exists( $final_temp_file ) ? filesize( $final_temp_file ) : 0;
+			if ( $merged_size !== (int) $session->expected_size ) {
+				self::reset_session_uploading( $session_id );
 				wp_delete_file( $final_temp_file );
 				wp_send_json_error( array( 'message' => 'Merged file size mismatch. Upload failed.' ) );
 			}
 
-			// Trick WordPress into processing this merged file
+			for ( $i = 0; $i < $chunks; $i++ ) {
+				wp_delete_file( $session_dir . '/' . $i . '.part' );
+			}
+
+			// Trick WordPress into processing this merged file.
 			$_FILES['async-upload']['tmp_name'] = $final_temp_file;
-			$_FILES['async-upload']['size']     = filesize( $final_temp_file );
+			$_FILES['async-upload']['size']     = $merged_size;
 			$_FILES['async-upload']['name']     = $name;
-			
-			// Unset chunk variables so our interceptor doesn't run again
+
+			// Unset chunk variables so our interceptor doesn't run again.
 			unset( $_POST['chunk'], $_POST['chunks'] );
 
-			// Add a prefilter to ensure test_form is false and move the file
-			add_filter( 'wp_handle_upload_prefilter', function( $file ) {
-				$file['test_form'] = false;
-				return $file;
-			} );
+			add_filter(
+				'wp_handle_upload_prefilter',
+				function( $file ) {
+					$file['test_form'] = false;
+					return $file;
+				}
+			);
 
-			// Add cleanup hook to remove session directory and mark as complete after upload is successful
-			add_action( 'add_attachment', function( $post_id ) use ( $session_dir, $session_id ) {
-				Nexura_Chunked_Upload::delete_dir( $session_dir );
-				
-				global $wpdb;
-				$sessions_table = $wpdb->prefix . 'nexura_upload_sessions';
-				$chunks_table   = $wpdb->prefix . 'nexura_upload_chunks';
-				// Mark session as complete
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-				$wpdb->query( $wpdb->prepare( "UPDATE {$sessions_table} SET status = 'complete' WHERE session_id = %s", $session_id ) );
-				// Clean up atomic chunk locks
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-				$wpdb->query( $wpdb->prepare( "DELETE FROM {$chunks_table} WHERE session_id = %s", $session_id ) );
-			});
+			add_filter(
+				'wp_handle_upload',
+				function( $upload ) use ( $session_dir, $session_id ) {
+					if ( isset( $upload['error'] ) ) {
+						Nexura_Chunked_Upload::fail_session( $session_id, $session_dir );
+					}
+					return $upload;
+				}
+			);
 
-			// Return early, letting WordPress's default wp_ajax_async-upload handle the rest!
+			add_action(
+				'add_attachment',
+				function() use ( $session_dir, $session_id ) {
+					Nexura_Chunked_Upload::delete_dir( $session_dir );
+
+					global $wpdb;
+					$sessions_table = $wpdb->prefix . 'nexura_upload_sessions';
+					$chunks_table   = $wpdb->prefix . 'nexura_upload_chunks';
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+					$wpdb->query( $wpdb->prepare( "UPDATE {$sessions_table} SET status = 'complete' WHERE session_id = %s", $session_id ) );
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+					$wpdb->query( $wpdb->prepare( "DELETE FROM {$chunks_table} WHERE session_id = %s", $session_id ) );
+				}
+			);
+
+			// Let WordPress's default wp_ajax_async-upload handler finish the request.
 			return;
 		}
 
@@ -446,27 +453,24 @@ class Nexura_Chunked_Upload {
 	 * Garbage collection for temporary chunks.
 	 */
 	public static function cleanup_temp_chunks() {
-		$upload_dir = wp_upload_dir();
-		$temp_dir   = trailingslashit( $upload_dir['basedir'] ) . 'nexura-temp';
-		
-		if ( ! is_dir( $temp_dir ) ) {
-			return;
-		}
-
 		global $wpdb;
 		$sessions_table = $wpdb->prefix . 'nexura_upload_sessions';
+		$temp_dir       = self::get_temp_base_dir();
 
-		// Fetch all expired sessions from DB
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$expired_sessions = $wpdb->get_results( "SELECT session_id FROM {$sessions_table} WHERE expires_at < NOW()" );
 
 		if ( $expired_sessions ) {
 			foreach ( $expired_sessions as $session ) {
-				$session_dir = $temp_dir . '/' . $session->session_id;
-				if ( is_dir( $session_dir ) ) {
-					self::delete_dir( $session_dir );
+				if ( ! preg_match( '/^nexura_[a-z0-9]+$/', $session->session_id ) ) {
+					continue;
 				}
-				// Clean up DB record
+				if ( $temp_dir ) {
+					$session_dir = $temp_dir . '/' . $session->session_id;
+					if ( is_dir( $session_dir ) ) {
+						self::delete_dir( $session_dir );
+					}
+				}
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 				$wpdb->query( $wpdb->prepare( "DELETE FROM {$sessions_table} WHERE session_id = %s", $session->session_id ) );
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
@@ -474,32 +478,189 @@ class Nexura_Chunked_Upload {
 			}
 		}
 
-		// Fallback for orphaned directories (if any) older than 48 hours to be safe
-		$session_dirs = glob( trailingslashit( $temp_dir ) . '*', GLOB_ONLYDIR );
-		$now   = time();
+		$dirs = array();
+		if ( $temp_dir && is_dir( $temp_dir ) ) {
+			$dirs[] = $temp_dir;
+		}
+		$upload_dir = wp_upload_dir();
+		if ( empty( $upload_dir['error'] ) ) {
+			$legacy = trailingslashit( $upload_dir['basedir'] ) . 'nexura-temp';
+			if ( is_dir( $legacy ) ) {
+				$dirs[] = $legacy;
+			}
+		}
 
-		if ( $session_dirs ) {
-			foreach ( $session_dirs as $dir ) {
-				if ( $now - filemtime( $dir ) > 48 * 3600 ) {
-					self::delete_dir( $dir );
+		$now = time();
+		foreach ( $dirs as $dir ) {
+			$session_dirs = glob( trailingslashit( $dir ) . 'nexura_*', GLOB_ONLYDIR );
+			if ( ! $session_dirs ) {
+				continue;
+			}
+			foreach ( $session_dirs as $session_dir ) {
+				if ( $now - filemtime( $session_dir ) > 48 * 3600 ) {
+					self::delete_dir( $session_dir );
 				}
 			}
 		}
 	}
 
 	/**
+	 * Writable directory for chunk parts, outside the web root when possible.
+	 *
+	 * @return string
+	 */
+	public static function get_temp_base_dir() {
+		$hash = substr( md5( defined( 'AUTH_KEY' ) ? AUTH_KEY : 'nexura-upload' ), 0, 12 );
+		$candidates = array();
+
+		$sys = rtrim( sys_get_temp_dir(), '/\\' );
+		if ( $sys && is_dir( $sys ) && self::is_path_writable( $sys ) ) {
+			$candidates[] = $sys . '/nexura-chunks-' . $hash;
+		}
+
+		$upload_dir = wp_upload_dir();
+		if ( empty( $upload_dir['error'] ) ) {
+			$candidates[] = trailingslashit( $upload_dir['basedir'] ) . 'nexura-temp-' . $hash;
+		}
+
+		foreach ( $candidates as $dir ) {
+			if ( ! is_dir( $dir ) ) {
+				wp_mkdir_p( $dir );
+			}
+			if ( is_dir( $dir ) && self::is_path_writable( $dir ) ) {
+				self::protect_dir( $dir );
+				return $dir;
+			}
+		}
+
+		return '';
+	}
+
+	/**
+	 * Whether a path is writable through the WordPress filesystem API.
+	 *
+	 * @param string $path File or directory path.
+	 * @return bool
+	 */
+	private static function is_path_writable( $path ) {
+		global $wp_filesystem;
+
+		if ( empty( $wp_filesystem ) ) {
+			require_once ABSPATH . 'wp-admin/includes/file.php';
+			WP_Filesystem();
+		}
+
+		return ( $wp_filesystem && $wp_filesystem->is_writable( $path ) );
+	}
+
+	/**
+	 * Block direct web access to a chunk directory.
+	 *
+	 * @param string $dir Directory path.
+	 */
+	private static function protect_dir( $dir ) {
+		$dir   = trailingslashit( $dir );
+		$index = $dir . 'index.php';
+		if ( ! file_exists( $index ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+			file_put_contents( $index, "<?php\n// Silence is golden.\n" );
+		}
+		$htaccess = $dir . '.htaccess';
+		if ( ! file_exists( $htaccess ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+			file_put_contents( $htaccess, "Require all denied\nOrder allow,deny\nDeny from all\n" );
+		}
+	}
+
+	/**
+	 * Put a failed merge back so the client can retry.
+	 *
+	 * @param string $session_id Session ID.
+	 */
+	public static function reset_session_uploading( $session_id ) {
+		global $wpdb;
+		$sessions_table = $wpdb->prefix . 'nexura_upload_sessions';
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		$wpdb->query( $wpdb->prepare( "UPDATE {$sessions_table} SET status = 'uploading' WHERE session_id = %s", $session_id ) );
+	}
+
+	/**
+	 * Drop a session after WordPress rejects the merged file, freeing the reserved quota.
+	 *
+	 * @param string $session_id  Session ID.
+	 * @param string $session_dir Session directory.
+	 */
+	public static function fail_session( $session_id, $session_dir ) {
+		global $wpdb;
+		$sessions_table = $wpdb->prefix . 'nexura_upload_sessions';
+		$chunks_table   = $wpdb->prefix . 'nexura_upload_chunks';
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$wpdb->delete( $sessions_table, array( 'session_id' => $session_id ), array( '%s' ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$chunks_table} WHERE session_id = %s", $session_id ) );
+		self::delete_dir( $session_dir );
+	}
+
+	/**
+	 * Concatenate chunk parts without deleting them.
+	 *
+	 * @param string $session_dir     Session directory.
+	 * @param int    $chunks          Chunk count.
+	 * @param string $final_temp_file Destination file.
+	 * @return true|WP_Error
+	 */
+	private static function merge_chunks( $session_dir, $chunks, $final_temp_file ) {
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		$out = fopen( $final_temp_file, 'wb' );
+		if ( ! $out ) {
+			return new WP_Error( 'nexura_merge', 'Failed to create merged file.' );
+		}
+
+		for ( $i = 0; $i < $chunks; $i++ ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+			$in = fopen( $session_dir . '/' . $i . '.part', 'rb' );
+			if ( ! $in ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+				fclose( $out );
+				return new WP_Error( 'nexura_merge', 'Failed to read chunk during merge.' );
+			}
+			$copied = stream_copy_to_stream( $in, $out );
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			fclose( $in );
+			if ( false === $copied ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+				fclose( $out );
+				return new WP_Error( 'nexura_merge', 'Failed to write merged file.' );
+			}
+		}
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		fclose( $out );
+		return true;
+	}
+
+	/**
 	 * Helper function to recursively delete a directory.
+	 *
+	 * @param string $dirPath Directory path.
 	 */
 	public static function delete_dir( $dirPath ) {
 		if ( ! is_dir( $dirPath ) ) {
 			return;
 		}
-		$files = glob( $dirPath . '*', GLOB_MARK );
-		foreach ( $files as $file ) {
-			if ( is_dir( $file ) ) {
-				self::delete_dir( $file );
+		$items = scandir( $dirPath );
+		if ( ! is_array( $items ) ) {
+			return;
+		}
+		foreach ( $items as $item ) {
+			if ( '.' === $item || '..' === $item ) {
+				continue;
+			}
+			$path = $dirPath . DIRECTORY_SEPARATOR . $item;
+			if ( is_dir( $path ) ) {
+				self::delete_dir( $path );
 			} else {
-				wp_delete_file( $file );
+				wp_delete_file( $path );
 			}
 		}
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir

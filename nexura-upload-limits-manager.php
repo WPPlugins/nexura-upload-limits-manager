@@ -2,8 +2,8 @@
 /**
  * Plugin Name:       Nexura Upload Limits Manager – Increase Maximum Upload File Size
  * Plugin URI:        https://wordpress.org/plugins/nexura-upload-limits-manager
- * Description:       Easily increase maximum upload file size, PHP memory limit & execution time. Features role/user upload quotas and storage analytics.
- * Version:           1.0.4
+ * Description:       Increase maximum upload file size, PHP memory, and execution time. Set storage quotas for roles and users.
+ * Version:           1.0.5
  * Author:            Nexura Security
  * Author URI:        https://nexurasecurity.com/
  * License:           GPLv2 or later
@@ -20,7 +20,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define Plugin Constants
-define( 'NEXURA_UPLOAD_MANAGER_VERSION', '1.0.4' );
+define( 'NEXURA_UPLOAD_MANAGER_VERSION', '1.0.5' );
 define( 'NEXURA_UPLOAD_MANAGER_FILE', __FILE__ );
 define( 'NEXURA_UPLOAD_MANAGER_DIR', plugin_dir_path( __FILE__ ) );
 define( 'NEXURA_UPLOAD_MANAGER_URL', plugin_dir_url( __FILE__ ) );
@@ -71,43 +71,26 @@ class Nexura_Upload_Manager {
 	 * Hook into actions and filters.
 	 */
 	private function init_hooks() {
-		register_activation_hook( NEXURA_UPLOAD_MANAGER_FILE, array( $this, 'activate' ) );
-		register_deactivation_hook( NEXURA_UPLOAD_MANAGER_FILE, array( $this, 'deactivate' ) );
 		add_action( 'nexura_daily_disk_check', array( 'Nexura_Upload_Manager_Limits', 'check_disk_space' ) );
-		// Run DB migration check directly since we are already inside plugins_loaded
+		// Run DB migration check directly since we are already inside plugins_loaded.
 		$this->maybe_upgrade();
-		
-		// Initialize Large File Chunking Engine
+		// Sites activated before 1.0.5 never scheduled these events.
+		$this->maybe_schedule_events();
+
+		// Initialize Large File Chunking Engine.
 		Nexura_Chunked_Upload::init();
 	}
 
 	/**
-	 * Runs on plugin activation.
-	 *
-	 * @since 1.0.0
+	 * Schedule cron events when they are missing.
 	 */
-	public function activate() {
-		// Initialize the DB schema for activity logs
-		Nexura_Upload_Activity_Logger::create_tables();
-		update_option( 'nexura_db_version', NEXURA_UPLOAD_MANAGER_VERSION );
+	public function maybe_schedule_events() {
 		if ( ! wp_next_scheduled( 'nexura_daily_disk_check' ) ) {
 			wp_schedule_event( time(), 'daily', 'nexura_daily_disk_check' );
 		}
 		if ( ! wp_next_scheduled( 'nexura_chunk_cleanup_event' ) ) {
 			wp_schedule_event( time(), 'daily', 'nexura_chunk_cleanup_event' );
 		}
-	}
-
-	/**
-	 * Runs on plugin deactivation.
-	 * Removes server configuration overrides (.htaccess / .user.ini).
-	 *
-	 * @since 1.0.1
-	 */
-	public function deactivate() {
-		Nexura_Upload_Manager_Limits::remove_server_config();
-		wp_clear_scheduled_hook( 'nexura_daily_disk_check' );
-		wp_clear_scheduled_hook( 'nexura_chunk_cleanup_event' );
 	}
 
 	/**
@@ -126,13 +109,9 @@ class Nexura_Upload_Manager {
 				// Ensure table exists before querying
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 				if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $logs_table ) ) === $logs_table ) {
-					// Delete older duplicate records, keeping the one with the highest ID
+					// Delete older duplicate records, keeping the one with the highest ID. Table name is not a value placeholder.
 					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-					$wpdb->query( "
-						DELETE t1 FROM {$logs_table} t1
-						INNER JOIN {$logs_table} t2
-						WHERE t1.attachment_id = t2.attachment_id AND t1.id < t2.id
-					" );
+					$wpdb->query( "DELETE t1 FROM {$logs_table} t1 INNER JOIN {$logs_table} t2 WHERE t1.attachment_id = t2.attachment_id AND t1.id < t2.id" );
 				}
 			}
 
@@ -142,7 +121,42 @@ class Nexura_Upload_Manager {
 	}
 }
 
-// Initialize the plugin
+/**
+ * Runs on plugin activation.
+ * Registered from the main file so it fires during activation, when plugins_loaded has already passed.
+ *
+ * @since 1.0.0
+ */
+function nexura_upload_manager_activate() {
+	require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-activity-logger.php';
+	Nexura_Upload_Activity_Logger::create_tables();
+	update_option( 'nexura_db_version', NEXURA_UPLOAD_MANAGER_VERSION );
+	if ( ! wp_next_scheduled( 'nexura_daily_disk_check' ) ) {
+		wp_schedule_event( time(), 'daily', 'nexura_daily_disk_check' );
+	}
+	if ( ! wp_next_scheduled( 'nexura_chunk_cleanup_event' ) ) {
+		wp_schedule_event( time(), 'daily', 'nexura_chunk_cleanup_event' );
+	}
+}
+
+/**
+ * Runs on plugin deactivation.
+ * Removes server configuration overrides (.htaccess / .user.ini).
+ *
+ * @since 1.0.1
+ */
+function nexura_upload_manager_deactivate() {
+	require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-upload-limits.php';
+	Nexura_Upload_Manager_Limits::remove_server_config();
+	wp_clear_scheduled_hook( 'nexura_daily_disk_check' );
+	wp_clear_scheduled_hook( 'nexura_chunk_cleanup_event' );
+	wp_clear_scheduled_hook( 'nexura_sync_media_event' );
+}
+
+register_activation_hook( NEXURA_UPLOAD_MANAGER_FILE, 'nexura_upload_manager_activate' );
+register_deactivation_hook( NEXURA_UPLOAD_MANAGER_FILE, 'nexura_upload_manager_deactivate' );
+
+// Initialize the plugin.
 function nexura_upload_manager_init() {
 	Nexura_Upload_Manager::get_instance();
 }

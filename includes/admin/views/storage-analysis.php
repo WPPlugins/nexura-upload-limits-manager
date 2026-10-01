@@ -231,7 +231,7 @@ if ( ! empty( $nexura_server_status['system_disk_usage']['raw_total'] ) ) {
 			if ( ! empty( $nexura_top_users ) ) :
 				foreach ( $nexura_top_users as $nexura_t_user ) :
 					$nexura_u_id = (int) $nexura_t_user->user_id;
-					$nexura_u_used = (int) $nexura_t_user->used_bytes;
+					$nexura_u_used = Nexura_Upload_Activity_Logger::get_user_storage_usage( $nexura_u_id );
 					$nexura_user_info = get_userdata( $nexura_u_id );
 					if ( ! $nexura_user_info ) continue;
 
