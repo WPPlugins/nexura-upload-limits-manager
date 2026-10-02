@@ -3,12 +3,12 @@ Contributors: prokashsarker2026, nexurasecurity
 Tags: increase upload limit, max upload size, big file uploads, storage quota, upload filesize
 Requires at least: 5.6
 Tested up to: 7.1
-Stable tag: 1.0.5
+Stable tag: 1.0.6
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Increase maximum upload file size, PHP memory, and execution time. Set storage quotas for roles and users.
+Raise upload size, memory, and time limits. Large files still upload when the host limit is 2 MB.
 
 == Description ==
 
@@ -95,6 +95,17 @@ The public site does not load this plugin's scripts or styles. Chunk uploads and
 
 
 == Changelog ==
+
+= 1.0.6 =
+* Images, videos, and other media still upload when the host PHP limit stays at 2 MB, including uploads from the block editor.
+* Theme and plugin ZIP installs are sent in small parts, then handed to the normal WordPress installer.
+* The default per-file limit is 512 MB until you save a different one, so chunking is not capped by the host's 2 MB limit.
+* Each upload part stays at or below 512 KB, so a 1 MB Nginx or CDN body limit does not reject the file before PHP sees it.
+* A theme or plugin package that is only documentation, not an installable zip, is rejected with a clear message.
+* Image processing asks WordPress for the plugin memory limit through the core image_memory_limit filter.
+* Storage Usage Analysis shows the real total in MB or GB, and lists WebP, AVIF, GIF, video, and audio separately.
+* Role upload limits are checked again on the server, and Default shows the current global limit.
+* Plugin Check nonce, input, and short-description warnings are cleared.
 
 = 1.0.5 =
 * Fix: Storage quotas now apply to normal Media Library uploads, not only chunked uploads.

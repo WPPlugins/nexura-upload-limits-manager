@@ -411,7 +411,7 @@ class Nexura_Upload_Activity_Logger {
 	 */
 	public static function get_storage_stats( $user_id = null ) {
 		$version = (int) get_option( 'nexura_stats_cache_version', 1 );
-		$cache_key = 'nexura_storage_stats_' . $version . ( $user_id ? '_' . $user_id : '' );
+		$cache_key = 'nexura_storage_stats_v2_' . $version . ( $user_id ? '_' . $user_id : '' );
 		
 		$cached = get_transient( $cache_key );
 		if ( false !== $cached ) {
@@ -447,12 +447,17 @@ class Nexura_Upload_Activity_Logger {
 		$results = $wpdb->get_results( "SELECT file_type, SUM(file_size) as total_size, COUNT(id) as total_files FROM `{$safe_table}` {$where} GROUP BY file_type", ARRAY_A );
 		
 		$stats = array(
-			'JPG'    => array( 'size' => 0, 'files' => 0, 'color' => '#36A2EB' ), // Blue
-			'PNG'    => array( 'size' => 0, 'files' => 0, 'color' => '#FF6384' ), // Pink/Red
-			'PDF'    => array( 'size' => 0, 'files' => 0, 'color' => '#FF9F40' ), // Orange
-			'ZIP'    => array( 'size' => 0, 'files' => 0, 'color' => '#4BC0C0' ), // Teal
-			'SVG'    => array( 'size' => 0, 'files' => 0, 'color' => '#9966FF' ), // Purple
-			'Others' => array( 'size' => 0, 'files' => 0, 'color' => '#C9CBCF' ), // Grey
+			'JPG'    => array( 'size' => 0, 'files' => 0, 'color' => '#36A2EB' ),
+			'PNG'    => array( 'size' => 0, 'files' => 0, 'color' => '#FF6384' ),
+			'WebP'   => array( 'size' => 0, 'files' => 0, 'color' => '#22C55E' ),
+			'AVIF'   => array( 'size' => 0, 'files' => 0, 'color' => '#14B8A6' ),
+			'GIF'    => array( 'size' => 0, 'files' => 0, 'color' => '#F59E0B' ),
+			'PDF'    => array( 'size' => 0, 'files' => 0, 'color' => '#FF9F40' ),
+			'ZIP'    => array( 'size' => 0, 'files' => 0, 'color' => '#4BC0C0' ),
+			'SVG'    => array( 'size' => 0, 'files' => 0, 'color' => '#9966FF' ),
+			'Video'  => array( 'size' => 0, 'files' => 0, 'color' => '#EF4444' ),
+			'Audio'  => array( 'size' => 0, 'files' => 0, 'color' => '#8B5CF6' ),
+			'Others' => array( 'size' => 0, 'files' => 0, 'color' => '#C9CBCF' ),
 		);
 
 		$total_size  = 0;
@@ -462,10 +467,20 @@ class Nexura_Upload_Activity_Logger {
 			foreach ( $results as $row ) {
 				$mime = strtolower( (string) $row['file_type'] );
 				
-				if ( $mime === 'image/jpeg' || $mime === 'image/jpg' ) {
+				if ( strpos( $mime, 'video/' ) === 0 ) {
+					$cat = 'Video';
+				} elseif ( strpos( $mime, 'audio/' ) === 0 ) {
+					$cat = 'Audio';
+				} elseif ( $mime === 'image/jpeg' || $mime === 'image/jpg' ) {
 					$cat = 'JPG';
 				} elseif ( $mime === 'image/png' ) {
 					$cat = 'PNG';
+				} elseif ( $mime === 'image/webp' ) {
+					$cat = 'WebP';
+				} elseif ( $mime === 'image/gif' ) {
+					$cat = 'GIF';
+				} elseif ( $mime === 'image/avif' ) {
+					$cat = 'AVIF';
 				} elseif ( $mime === 'application/pdf' ) {
 					$cat = 'PDF';
 				} elseif ( $mime === 'application/zip' || $mime === 'application/x-zip-compressed' ) {

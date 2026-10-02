@@ -1,7 +1,7 @@
 <?php
 if ( ! defined( 'ABSPATH' ) ) exit;
 
-$nexura_global_limit = get_option( 'nexura_global_upload_limit', '40M' );
+$nexura_global_limit = get_option( 'nexura_global_upload_limit', Nexura_Upload_Manager_Limits::DEFAULT_UPLOAD_LIMIT );
 $nexura_exec_time    = get_option( 'nexura_max_execution_time', '120' );
 $nexura_memory_limit = get_option( 'nexura_memory_limit', '512M' );
 
@@ -9,7 +9,7 @@ $nexura_target_bytes      = ( $nexura_global_limit === 'Unlimited' ) ? wp_conver
 $nexura_real_upload_bytes = wp_convert_hr_to_bytes( ini_get( 'upload_max_filesize' ) );
 $nexura_real_post_bytes   = wp_convert_hr_to_bytes( ini_get( 'post_max_size' ) );
 $nexura_real_limit        = min( $nexura_real_upload_bytes, $nexura_real_post_bytes );
-$nexura_is_blocked        = ( $nexura_target_bytes > $nexura_real_limit && get_option('nexura_global_upload_limit') );
+$nexura_is_blocked        = ( $nexura_real_limit > 0 && $nexura_target_bytes > $nexura_real_limit );
 
 
 $nexura_size_options = array(
@@ -40,21 +40,20 @@ $nexura_memory_options = array(
 <h2 style="margin-top:0;"><?php esc_html_e( 'Apply Upload Limit for All Users', 'nexura-upload-limits-manager' ); ?></h2>
 
 <?php if ( $nexura_is_blocked ) : ?>
-<div style="background: #fff8e5; border-left: 4px solid #f56e28; padding: 12px 15px; margin-bottom: 20px; border-radius: 3px; box-shadow: 0 1px 1px rgba(0,0,0,.04);">
-	<h4 style="margin: 0 0 8px; font-size: 14px; color: #d63638; display: flex; align-items: center; gap: 6px;">
-		<span class="dashicons dashicons-warning"></span> <?php esc_html_e( 'Warning: Your server is blocking the limit increase!', 'nexura-upload-limits-manager' ); ?>
+<div style="background: #f0f6fc; border-left: 4px solid #2271b1; padding: 12px 15px; margin-bottom: 20px; border-radius: 3px; box-shadow: 0 1px 1px rgba(0,0,0,.04);">
+	<h4 style="margin: 0 0 8px; font-size: 14px; color: #1d2327; display: flex; align-items: center; gap: 6px;">
+		<span class="dashicons dashicons-upload"></span> <?php esc_html_e( 'Host limit stays low. Uploads still go through.', 'nexura-upload-limits-manager' ); ?>
 	</h4>
 	<p style="margin: 0 0 8px; font-size: 13px; color: #3c434a;">
 		<?php printf(
-			/* translators: 1: user global limit, 2: actual server limit */
-			wp_kses_post( __( 'You have set the global limit to <strong>%1$s</strong>, but your server is still strictly enforcing a limit of <strong>%2$s</strong>.', 'nexura-upload-limits-manager' ) ),
+			/* translators: 1: plugin upload limit, 2: actual server limit */
+			wp_kses_post( __( 'The plugin limit is <strong>%1$s</strong>. This server still reports a PHP limit of <strong>%2$s</strong>.', 'nexura-upload-limits-manager' ) ),
 			esc_html( $nexura_global_limit ),
 			esc_html( ini_get( 'upload_max_filesize' ) )
 		); ?>
 	</p>
 	<p style="margin: 0; font-size: 13px; color: #3c434a;">
-		<strong><?php esc_html_e( 'Why?', 'nexura-upload-limits-manager' ); ?></strong> <?php echo wp_kses_post( __( 'Some Managed WordPress Hosts (like WP Engine, Kinsta, AWS Bitnami) actively block plugins from modifying <code>.htaccess</code> or <code>.user.ini</code> for security reasons.', 'nexura-upload-limits-manager' ) ); ?><br>
-		<strong><?php esc_html_e( 'Solution:', 'nexura-upload-limits-manager' ); ?></strong> <?php esc_html_e( "If you just saved the settings, wait 5 minutes and refresh (PHP-FPM cache). If it still doesn't increase, you must contact your hosting provider's support team to increase the PHP limits.", 'nexura-upload-limits-manager' ); ?>
+		<?php esc_html_e( 'Images, videos, other media files, theme ZIPs, and plugin ZIPs are sent in small parts, so that PHP limit does not block the upload. The finished file still has to fit on disk.', 'nexura-upload-limits-manager' ); ?>
 	</p>
 </div>
 <?php endif; ?>

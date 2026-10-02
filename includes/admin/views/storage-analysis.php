@@ -2,7 +2,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 $nexura_stats = Nexura_Upload_Activity_Logger::get_storage_stats();
-$nexura_total_gb = number_format( $nexura_stats['total_size'] / ( 1024 * 1024 * 1024 ), 2 );
+$nexura_total_label = size_format( (int) $nexura_stats['total_size'], 2 );
 ?>
 
 <div class="nexura-upload-card" style="flex: 1; min-width: 250px; max-width: 350px;">
@@ -16,7 +16,7 @@ $nexura_total_gb = number_format( $nexura_stats['total_size'] / ( 1024 * 1024 * 
 	</div>
 	
 	<p class="nexura-upload-desc">
-		<?php esc_html_e( 'Breakdown of files uploaded to your Media Library.', 'nexura-upload-limits-manager' ); ?>
+		<?php esc_html_e( 'Disk space used by the Media Library, including generated image sizes.', 'nexura-upload-limits-manager' ); ?>
 	</p>
 	
 	<div>
@@ -24,8 +24,7 @@ $nexura_total_gb = number_format( $nexura_stats['total_size'] / ( 1024 * 1024 * 
 			<?php foreach ( $nexura_stats['categories'] as $nexura_name => $nexura_data ) : 
 				if ( $nexura_data['files'] === 0 ) continue;
 				$nexura_cat_percent = $nexura_stats['total_size'] > 0 ? round(($nexura_data['size'] / $nexura_stats['total_size']) * 100) : 0;
-				$nexura_size_mb = number_format( $nexura_data['size'] / 1048576, 2 );
-				$nexura_size_str = ($nexura_size_mb > 1024) ? number_format( $nexura_data['size'] / 1073741824, 2 ) . ' GB' : $nexura_size_mb . ' MB';
+				$nexura_size_str = size_format( (int) $nexura_data['size'], 2 );
 			?>
 			<div>
 				<div class="nexura-upload-stat-row">
@@ -42,7 +41,7 @@ $nexura_total_gb = number_format( $nexura_stats['total_size'] / ( 1024 * 1024 * 
 		<?php endif; ?>
 		
 		<div class="nexura-upload-total-box">
-			<h4 class="nexura-upload-total-val"><?php echo esc_html( $nexura_total_gb ); ?> GB</h4>
+			<h4 class="nexura-upload-total-val"><?php echo esc_html( $nexura_total_label ); ?></h4>
 			<div class="nexura-upload-info-label"><?php esc_html_e( 'Total Uploaded Media', 'nexura-upload-limits-manager' ); ?></div>
 			<p style="color: #8c8f94; font-size: 11px; margin: 8px 0 15px 0;"><?php esc_html_e( 'Updated recently', 'nexura-upload-limits-manager' ); ?></p>
 			<a href="?page=nexura-upload-manager&tab=<?php echo esc_attr($nexura_current_tab); ?>&action=nexura_recalculate_storage&_wpnonce=<?php echo esc_attr(wp_create_nonce('nexura_stats_action')); ?>" class="button" style="width: 100%; text-align: center;"><?php esc_html_e( 'Recalculate Storage', 'nexura-upload-limits-manager' ); ?></a>

@@ -9,10 +9,81 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Nexura_Upload_Manager_Limits {
 
+	/**
+	 * Per-file limit used before an admin saves a custom value.
+	 * Chunked uploads follow this, so a host locked at 2 MB does not block the file.
+	 */
+	const DEFAULT_UPLOAD_LIMIT = '512M';
+
 	public static function init() {
 		add_filter( 'upload_size_limit', array( __CLASS__, 'filter_upload_size_limit' ), 999 );
 		add_filter( 'wp_handle_upload_prefilter', array( __CLASS__, 'check_storage_quota' ) );
+		add_filter( 'wp_handle_sideload_prefilter', array( __CLASS__, 'check_storage_quota' ) );
+		add_filter( 'image_memory_limit', array( __CLASS__, 'filter_memory_limit' ) );
+		add_filter( 'admin_memory_limit', array( __CLASS__, 'filter_memory_limit' ) );
 		add_action( 'admin_init', array( __CLASS__, 'save_settings' ) );
+		self::apply_runtime_limits();
+	}
+
+	/**
+	 * Memory value WordPress should request for image work and admin screens.
+	 *
+	 * Uses the image_memory_limit and admin_memory_limit filters from core.
+	 * A host that locks memory_limit will ignore the request.
+	 *
+	 * @param int|string $limit Current limit.
+	 * @return int|string
+	 */
+	public static function filter_memory_limit( $limit ) {
+		$configured = get_option( 'nexura_memory_limit', '512M' );
+		if ( ! is_string( $configured ) || '' === $configured ) {
+			return $limit;
+		}
+		if ( '-1' === $configured ) {
+			return '-1';
+		}
+
+		$configured_bytes = wp_convert_hr_to_bytes( $configured );
+		$current_bytes    = wp_convert_hr_to_bytes( $limit );
+		if ( $configured_bytes > $current_bytes ) {
+			return $configured;
+		}
+
+		return $limit;
+	}
+
+	/**
+	 * Raise memory and time limits for admin uploads.
+	 *
+	 * upload_max_filesize cannot be changed mid-request. Chunking covers that limit.
+	 */
+	public static function apply_runtime_limits() {
+		if ( ! is_admin() && ! wp_doing_ajax() ) {
+			return;
+		}
+
+		$exec_time    = (int) get_option( 'nexura_max_execution_time', 120 );
+		$memory_limit = get_option( 'nexura_memory_limit', '512M' );
+
+		if ( $exec_time < 30 ) {
+			$exec_time = 30;
+		}
+
+		if ( function_exists( 'set_time_limit' ) ) {
+			// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Extends this admin request so a large upload can finish.
+			@set_time_limit( $exec_time );
+		}
+
+		if ( function_exists( 'ini_set' ) ) {
+			// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Same request-time extension as set_time_limit().
+			@ini_set( 'max_execution_time', (string) $exec_time );
+			// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Lets a slow upload body finish arriving.
+			@ini_set( 'max_input_time', (string) $exec_time );
+			if ( is_string( $memory_limit ) && '' !== $memory_limit ) {
+				// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Raises memory for image processing when the host allows it.
+				@ini_set( 'memory_limit', $memory_limit );
+			}
+		}
 	}
 
 	/**
@@ -155,8 +226,9 @@ class Nexura_Upload_Manager_Limits {
 			}
 		}
 
-		// Fallback to the saved global limit. An unsaved option keeps WordPress's own limit.
-		$global_limit = get_option( 'nexura_global_upload_limit', '' );
+		// Fallback to the saved global limit. Until an admin saves one, use the plugin default
+		// so chunked uploads are not stuck on the host's 2 MB PHP limit.
+		$global_limit = get_option( 'nexura_global_upload_limit', self::DEFAULT_UPLOAD_LIMIT );
 		if ( ! empty( $global_limit ) && $global_limit !== 'Default' ) {
 			if ( $global_limit === 'Unlimited' ) {
 				return PHP_INT_MAX;
@@ -368,14 +440,28 @@ class Nexura_Upload_Manager_Limits {
 			}
 		}
 
-		$user  = wp_get_current_user();
+		$user = wp_get_current_user();
+
+		$per_file = self::get_effective_per_file_limit( $user->ID );
+		$incoming_size = isset( $file['size'] ) ? (int) $file['size'] : 0;
+		if ( $incoming_size <= 0 && ! empty( $file['tmp_name'] ) && is_string( $file['tmp_name'] ) && file_exists( $file['tmp_name'] ) ) {
+			$incoming_size = (int) filesize( $file['tmp_name'] );
+		}
+		if ( $per_file > 0 && $per_file < PHP_INT_MAX && $incoming_size > $per_file ) {
+			$file['error'] = sprintf(
+				/* translators: %s: maximum file size. */
+				__( 'This file is larger than your upload limit (%s).', 'nexura-upload-limits-manager' ),
+				size_format( $per_file )
+			);
+			return $file;
+		}
+
 		$state = self::get_user_quota_state( $user->ID );
 
 		if ( $state['enforced'] && $state['bytes'] > 0 ) {
 			$max_quota_bytes = (int) $state['bytes'];
 			require_once NEXURA_UPLOAD_MANAGER_DIR . 'includes/class-activity-logger.php';
 			$current_usage = Nexura_Upload_Activity_Logger::get_user_storage_usage( $user->ID );
-			$incoming_size = isset( $file['size'] ) ? (int) $file['size'] : 0;
 			$total_projected = $current_usage + $incoming_size;
 
 			if ( $total_projected > $max_quota_bytes ) {

@@ -86,6 +86,9 @@ class Nexura_Upload_Manager_Admin {
 		);
 
 		foreach ( $stats['categories'] as $name => $data ) {
+			if ( empty( $data['files'] ) ) {
+				continue;
+			}
 			$admin_vars['chart_labels'][]     = $name;
 			$admin_vars['chart_data_size'][]  = $data['size'];
 			$admin_vars['chart_colors'][]     = $data['color'];

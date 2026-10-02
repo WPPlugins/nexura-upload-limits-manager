@@ -23,10 +23,15 @@ class Nexura_Chunked_Upload {
 		
 		// Modify plupload default settings to enable chunking
 		add_filter( 'plupload_default_settings', array( __CLASS__, 'enable_chunking' ) );
+
+		// Theme ZIP, plugin ZIP, and block-editor uploads that do not use Plupload.
+		add_action( 'wp_ajax_nexura_package_chunk', array( __CLASS__, 'handle_package_chunk' ) );
+		add_action( 'wp_ajax_nexura_rest_media_chunk', array( __CLASS__, 'handle_rest_media_chunk' ) );
 		
 		// Enqueue JS for session_id and total_size injection.
 		add_action( 'admin_enqueue_scripts', array( __CLASS__, 'enqueue_scripts' ) );
 		add_action( 'wp_enqueue_media', array( __CLASS__, 'enqueue_scripts' ) );
+		add_action( 'enqueue_block_editor_assets', array( __CLASS__, 'enqueue_scripts' ) );
 		
 		// Garbage collection event
 		add_action( 'nexura_chunk_cleanup_event', array( __CLASS__, 'cleanup_temp_chunks' ) );
@@ -35,7 +40,7 @@ class Nexura_Chunked_Upload {
 	/**
 	 * Enqueue admin scripts for Plupload modification.
 	 */
-	public static function enqueue_scripts() {
+	public static function enqueue_scripts( $hook = '' ) {
 		wp_enqueue_script(
 			'nexura-chunk-init',
 			NEXURA_UPLOAD_MANAGER_URL . 'assets/js/nexura-chunk-init.js',
@@ -43,6 +48,52 @@ class Nexura_Chunked_Upload {
 			NEXURA_UPLOAD_MANAGER_VERSION,
 			true
 		);
+
+		$shared = array(
+			'ajaxUrl'     => admin_url( 'admin-ajax.php' ),
+			'chunkSize'   => self::get_chunk_size_bytes(),
+			'singleLimit' => self::get_single_request_limit(),
+		);
+
+		wp_enqueue_script(
+			'nexura-rest-chunk',
+			NEXURA_UPLOAD_MANAGER_URL . 'assets/js/nexura-rest-chunk.js',
+			array( 'wp-api-fetch' ),
+			NEXURA_UPLOAD_MANAGER_VERSION,
+			true
+		);
+		wp_localize_script(
+			'nexura-rest-chunk',
+			'nexuraRestChunk',
+			array_merge(
+				$shared,
+				array(
+					'nonce' => wp_create_nonce( 'nexura_rest_media_chunk' ),
+				)
+			)
+		);
+
+		if ( in_array( $hook, array( 'plugin-install.php', 'theme-install.php' ), true ) ) {
+			wp_enqueue_script(
+				'nexura-package-upload',
+				NEXURA_UPLOAD_MANAGER_URL . 'assets/js/nexura-package-upload.js',
+				array(),
+				NEXURA_UPLOAD_MANAGER_VERSION,
+				true
+			);
+			wp_localize_script(
+				'nexura-package-upload',
+				'nexuraPackage',
+				array_merge(
+					$shared,
+					array(
+						'nonce'   => wp_create_nonce( 'nexura_package_upload' ),
+						'working' => __( 'Uploading…', 'nexura-upload-limits-manager' ),
+						'failed'  => __( 'Upload failed. Please try again.', 'nexura-upload-limits-manager' ),
+					)
+				)
+			);
+		}
 	}
 
 	/**
@@ -68,18 +119,55 @@ class Nexura_Chunked_Upload {
 	}
 
 	/**
-	 * Chunk size that fits under post_max_size, capped at 5MB.
+	 * Chunk size that stays under PHP and under a 1 MB proxy body cap.
+	 *
+	 * Nginx defaults to client_max_body_size 1m. A plugin cannot change that file.
+	 * Every part stays at or below 512 KB so a 413 from Nginx or a CDN is avoided
+	 * even when PHP itself allows a much larger upload.
 	 *
 	 * @return int
 	 */
-	private static function get_chunk_size_bytes() {
-		$target   = 5 * MB_IN_BYTES;
-		$post_max = wp_convert_hr_to_bytes( ini_get( 'post_max_size' ) );
-		if ( $post_max > 0 ) {
-			$safe   = (int) floor( $post_max * 0.75 );
-			$target = min( $target, max( 102400, $safe ) );
+	public static function get_chunk_size_bytes() {
+		$proxy_safe = 512 * 1024;
+		$limits     = self::php_request_limits();
+		if ( ! $limits ) {
+			return $proxy_safe;
 		}
-		return (int) $target;
+
+		$under_php = (int) floor( min( $limits ) * 0.45 );
+		if ( $under_php < 1024 ) {
+			return $proxy_safe;
+		}
+
+		return (int) min( $proxy_safe, $under_php );
+	}
+
+	/**
+	 * Largest body that is safe to send in one request.
+	 *
+	 * Matches the chunk size. A single request at 85% of post_max_size still
+	 * fails when Nginx or Cloudflare cuts the body off at 1 MB.
+	 *
+	 * @return int
+	 */
+	public static function get_single_request_limit() {
+		return self::get_chunk_size_bytes();
+	}
+
+	/**
+	 * Positive upload_max_filesize and post_max_size values, in bytes.
+	 *
+	 * @return int[]
+	 */
+	private static function php_request_limits() {
+		$limits = array();
+		foreach ( array( 'post_max_size', 'upload_max_filesize' ) as $key ) {
+			$bytes = wp_convert_hr_to_bytes( ini_get( $key ) );
+			if ( $bytes > 0 ) {
+				$limits[] = $bytes;
+			}
+		}
+		return $limits;
 	}
 
 	/**
@@ -665,5 +753,620 @@ class Nexura_Chunked_Upload {
 		}
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir
 		rmdir( $dirPath );
+	}
+
+	/**
+	 * Receive a theme or plugin ZIP in parts, then hand it to the core installer.
+	 */
+	public static function handle_package_chunk() {
+		check_ajax_referer( 'nexura_package_upload' );
+
+		$type = isset( $_POST['package_type'] ) ? sanitize_key( wp_unslash( $_POST['package_type'] ) ) : '';
+		if ( 'plugin' === $type ) {
+			if ( ! current_user_can( 'upload_plugins' ) ) {
+				wp_send_json_error( array( 'message' => __( 'You are not allowed to install plugins.', 'nexura-upload-limits-manager' ) ) );
+			}
+		} elseif ( 'theme' === $type ) {
+			if ( ! current_user_can( 'upload_themes' ) ) {
+				wp_send_json_error( array( 'message' => __( 'You are not allowed to install themes.', 'nexura-upload-limits-manager' ) ) );
+			}
+		} else {
+			wp_send_json_error( array( 'message' => __( 'Invalid package type.', 'nexura-upload-limits-manager' ) ) );
+		}
+
+		$name = isset( $_POST['name'] ) ? sanitize_file_name( wp_unslash( $_POST['name'] ) ) : '';
+		if ( ! preg_match( '/\.zip$/i', $name ) ) {
+			wp_send_json_error( array( 'message' => __( 'Only .zip archives may be uploaded.', 'nexura-upload-limits-manager' ) ) );
+		}
+
+		$cached = self::finished_payload( $type );
+		if ( $cached ) {
+			wp_send_json_success( $cached );
+		}
+
+		$result = self::accept_chunk( $type );
+		if ( is_wp_error( $result ) ) {
+			self::send_chunk_error( $result );
+		}
+		if ( empty( $result['complete'] ) ) {
+			wp_send_json_success( array( 'message' => 'part-received' ) );
+		}
+
+		if ( ! self::is_zip_file( $result['path'] ) ) {
+			self::delete_dir( $result['dir'] );
+			wp_send_json_error( array( 'message' => __( 'This file is not a valid zip archive.', 'nexura-upload-limits-manager' ) ) );
+		}
+
+		$structure_error = self::package_structure_error( $result['path'], $type );
+		if ( '' !== $structure_error ) {
+			self::delete_dir( $result['dir'] );
+			wp_send_json_error( array( 'message' => $structure_error ) );
+		}
+
+		$redirect = self::stage_package_for_installer( $result['path'], $name, $type );
+		self::delete_dir( $result['dir'] );
+		if ( is_wp_error( $redirect ) ) {
+			wp_send_json_error( array( 'message' => $redirect->get_error_message() ) );
+		}
+
+		$payload = array( 'redirect' => $redirect );
+		self::remember_payload( $type, $payload );
+		wp_send_json_success( $payload );
+	}
+
+	/**
+	 * Receive a media file in parts for the block editor, which posts once to the REST API.
+	 */
+	public static function handle_rest_media_chunk() {
+		check_ajax_referer( 'nexura_rest_media_chunk' );
+
+		if ( ! current_user_can( 'upload_files' ) ) {
+			wp_send_json_error( array( 'message' => __( 'You are not allowed to upload files.', 'nexura-upload-limits-manager' ) ) );
+		}
+
+		$name = isset( $_POST['name'] ) ? sanitize_file_name( wp_unslash( $_POST['name'] ) ) : '';
+		if ( '' === $name ) {
+			wp_send_json_error( array( 'message' => __( 'Invalid file name.', 'nexura-upload-limits-manager' ) ) );
+		}
+
+		$cached = self::finished_payload( 'media' );
+		if ( $cached ) {
+			wp_send_json_success( $cached );
+		}
+
+		$result = self::accept_chunk( 'media' );
+		if ( is_wp_error( $result ) ) {
+			self::send_chunk_error( $result );
+		}
+		if ( empty( $result['complete'] ) ) {
+			wp_send_json_success( array( 'message' => 'part-received' ) );
+		}
+
+		$parent = isset( $_POST['post'] ) ? absint( wp_unslash( $_POST['post'] ) ) : 0;
+		$caption = ( isset( $_POST['caption'] ) && is_string( $_POST['caption'] ) ) ? wp_kses_post( wp_unslash( $_POST['caption'] ) ) : '';
+		$description = ( isset( $_POST['description'] ) && is_string( $_POST['description'] ) ) ? wp_kses_post( wp_unslash( $_POST['description'] ) ) : '';
+		$title = ( isset( $_POST['title'] ) && is_string( $_POST['title'] ) ) ? sanitize_text_field( wp_unslash( $_POST['title'] ) ) : '';
+		$alt_text = ( isset( $_POST['alt_text'] ) && is_string( $_POST['alt_text'] ) ) ? sanitize_text_field( wp_unslash( $_POST['alt_text'] ) ) : '';
+
+		$attachment = self::create_media_attachment(
+			$result['path'],
+			$name,
+			array(
+				'parent'      => $parent,
+				'caption'     => $caption,
+				'description' => $description,
+				'title'       => $title,
+				'alt_text'    => $alt_text,
+			)
+		);
+		self::delete_dir( $result['dir'] );
+		if ( is_wp_error( $attachment ) ) {
+			wp_send_json_error( array( 'message' => $attachment->get_error_message() ) );
+		}
+
+		$payload = array( 'attachment' => $attachment );
+		self::remember_payload( 'media', $payload );
+		wp_send_json_success( $payload );
+	}
+
+	/**
+	 * Chunk fields from the current request.
+	 *
+	 * Callers verify the AJAX nonce before this runs. The temporary path is a PHP upload path, checked with is_uploaded_file().
+	 *
+	 * @return array{chunk:int,chunks:int,total_size:int,resume:string,tmp_name:string}
+	 */
+	private static function posted_chunk() {
+		// phpcs:disable WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		$chunk      = isset( $_POST['chunk'] ) ? (int) $_POST['chunk'] : -1;
+		$chunks     = isset( $_POST['chunks'] ) ? (int) $_POST['chunks'] : 0;
+		$total_size = isset( $_POST['nexura_total_size'] ) ? (int) $_POST['nexura_total_size'] : 0;
+		$resume     = isset( $_POST['nexura_resume_id'] ) ? sanitize_text_field( wp_unslash( $_POST['nexura_resume_id'] ) ) : '';
+		$tmp_name   = '';
+		if ( isset( $_FILES['nexura_part']['tmp_name'] ) ) {
+			$raw_tmp = wp_unslash( $_FILES['nexura_part']['tmp_name'] );
+			if ( is_string( $raw_tmp ) ) {
+				$tmp_name = $raw_tmp;
+			}
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+
+		return array(
+			'chunk'      => $chunk,
+			'chunks'     => $chunks,
+			'total_size' => $total_size,
+			'resume'     => $resume,
+			'tmp_name'   => $tmp_name,
+		);
+	}
+
+	/**
+	 * Store one uploaded part. The last part merges the file.
+	 *
+	 * @param string $kind Session group: plugin, theme, or media.
+	 * @return array|WP_Error
+	 */
+	private static function accept_chunk( $kind ) {
+		$posted     = self::posted_chunk();
+		$chunk      = $posted['chunk'];
+		$chunks     = $posted['chunks'];
+		$total_size = $posted['total_size'];
+		$resume     = $posted['resume'];
+		$tmp_name   = $posted['tmp_name'];
+
+		if ( '' === $resume || strlen( $resume ) > 200 ) {
+			return new WP_Error( 'nexura_chunk', __( 'Invalid upload id.', 'nexura-upload-limits-manager' ) );
+		}
+		if ( $chunks < 1 || $chunk < 0 || $chunk >= $chunks || $total_size <= 0 ) {
+			return new WP_Error( 'nexura_chunk', __( 'Invalid upload part.', 'nexura-upload-limits-manager' ) );
+		}
+
+		$max_bytes = self::max_accepted_bytes();
+		if ( $total_size > $max_bytes ) {
+			return new WP_Error(
+				'nexura_chunk',
+				sprintf(
+					/* translators: %s: maximum file size. */
+					__( 'File size exceeds your upload limit (%s).', 'nexura-upload-limits-manager' ),
+					size_format( $max_bytes )
+				)
+			);
+		}
+
+		$max_chunks = (int) ceil( $max_bytes / self::get_chunk_size_bytes() ) + 2;
+		if ( $chunks > $max_chunks ) {
+			return new WP_Error( 'nexura_chunk', __( 'Invalid upload part.', 'nexura-upload-limits-manager' ) );
+		}
+
+		if ( '' === $tmp_name || ! is_uploaded_file( $tmp_name ) ) {
+			return new WP_Error( 'nexura_chunk', __( 'Upload data missing.', 'nexura-upload-limits-manager' ) );
+		}
+
+		$chunk_bytes = (int) filesize( $tmp_name );
+		if ( $chunk_bytes <= 0 || $chunk_bytes > ( self::get_chunk_size_bytes() + 65536 ) ) {
+			return new WP_Error( 'nexura_chunk', __( 'This part is too large for the server.', 'nexura-upload-limits-manager' ) );
+		}
+
+		$free = function_exists( 'disk_free_space' ) ? disk_free_space( ABSPATH ) : false;
+		if ( false !== $free && $free < ( $total_size + 52428800 ) ) {
+			return new WP_Error( 'nexura_chunk', __( 'Not enough free disk space for this file.', 'nexura-upload-limits-manager' ) );
+		}
+
+		$session_id = self::session_id_for( $kind, $resume );
+		if ( '' === $session_id ) {
+			return new WP_Error( 'nexura_chunk', __( 'Invalid upload id.', 'nexura-upload-limits-manager' ) );
+		}
+		$temp_dir   = self::get_temp_base_dir();
+		if ( ! $temp_dir ) {
+			return new WP_Error( 'nexura_chunk', __( 'Temporary upload directory is not writable.', 'nexura-upload-limits-manager' ) );
+		}
+
+		$session_dir = $temp_dir . '/' . $session_id;
+		if ( ! is_dir( $session_dir ) ) {
+			wp_mkdir_p( $session_dir );
+			self::protect_dir( $session_dir );
+		}
+
+		$lock = fopen( $session_dir . '/lock', 'c' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		if ( ! $lock ) {
+			return new WP_Error( 'nexura_chunk', __( 'Could not lock the upload session.', 'nexura-upload-limits-manager' ) );
+		}
+		flock( $lock, LOCK_EX );
+
+		$meta_path = $session_dir . '/meta.json';
+		$meta      = array();
+		if ( file_exists( $meta_path ) ) {
+			$decoded = json_decode( (string) file_get_contents( $meta_path ), true ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+			if ( is_array( $decoded ) ) {
+				$meta = $decoded;
+			}
+		}
+
+		if ( $meta ) {
+			if ( (int) $meta['total_size'] !== $total_size || (int) $meta['chunks'] !== $chunks ) {
+				flock( $lock, LOCK_UN );
+				fclose( $lock ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+				return new WP_Error( 'nexura_chunk', __( 'Upload session does not match this file.', 'nexura-upload-limits-manager' ) );
+			}
+		} else {
+			file_put_contents( // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+				$meta_path,
+				wp_json_encode(
+					array(
+						'total_size' => $total_size,
+						'chunks'     => $chunks,
+					)
+				)
+			);
+		}
+
+		$part = $session_dir . '/' . $chunk . '.part';
+		if ( ! file_exists( $part ) ) {
+			$moved = rename( $tmp_name, $part ); // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
+			if ( ! $moved ) {
+				$moved = copy( $tmp_name, $part ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_copy
+			}
+			if ( ! $moved ) {
+				flock( $lock, LOCK_UN );
+				fclose( $lock ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+				return new WP_Error( 'nexura_chunk', __( 'Could not store this part of the file.', 'nexura-upload-limits-manager' ) );
+			}
+		}
+
+		$received = 0;
+		$complete = true;
+		for ( $i = 0; $i < $chunks; $i++ ) {
+			$piece = $session_dir . '/' . $i . '.part';
+			if ( ! file_exists( $piece ) ) {
+				$complete = false;
+				continue;
+			}
+			$received += (int) filesize( $piece );
+		}
+
+		if ( $received > $total_size ) {
+			wp_delete_file( $part );
+			flock( $lock, LOCK_UN );
+			fclose( $lock ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			return new WP_Error( 'nexura_chunk', __( 'Uploaded size does not match the file.', 'nexura-upload-limits-manager' ) );
+		}
+
+		if ( ! $complete ) {
+			flock( $lock, LOCK_UN );
+			fclose( $lock ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			return array( 'complete' => false );
+		}
+
+		if ( $received !== $total_size ) {
+			flock( $lock, LOCK_UN );
+			fclose( $lock ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			return new WP_Error( 'nexura_chunk', __( 'Uploaded size does not match the file.', 'nexura-upload-limits-manager' ) );
+		}
+
+		$claim = $session_dir . '/claimed';
+		if ( file_exists( $claim ) ) {
+			flock( $lock, LOCK_UN );
+			fclose( $lock ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			return new WP_Error( 'nexura_finalizing', __( 'Upload is being finalized.', 'nexura-upload-limits-manager' ) );
+		}
+		file_put_contents( $claim, '1' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+
+		$merged = $session_dir . '/merged.bin';
+		if ( ! file_exists( $merged ) ) {
+			$merged_result = self::merge_chunks( $session_dir, $chunks, $merged );
+			if ( is_wp_error( $merged_result ) ) {
+				wp_delete_file( $claim );
+				flock( $lock, LOCK_UN );
+				fclose( $lock ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+				return $merged_result;
+			}
+		}
+
+		flock( $lock, LOCK_UN );
+		fclose( $lock ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+
+		return array(
+			'complete' => true,
+			'path'     => $merged,
+			'dir'      => $session_dir,
+		);
+	}
+
+	/**
+	 * JSON error for a chunk request. Finalizing is marked so the browser can wait and retry.
+	 *
+	 * @param WP_Error $error Error from the chunk handler.
+	 */
+	private static function send_chunk_error( $error ) {
+		$data = array( 'message' => $error->get_error_message() );
+		if ( 'nexura_finalizing' === $error->get_error_code() ) {
+			$data['code'] = 'finalizing';
+		}
+		wp_send_json_error( $data );
+	}
+
+	/**
+	 * Stable session id for this user and file.
+	 *
+	 * @param string $kind plugin, theme, or media.
+	 * @return string
+	 */
+	private static function session_id_from_request( $kind ) {
+		$posted = self::posted_chunk();
+		return self::session_id_for( $kind, $posted['resume'] );
+	}
+
+	/**
+	 * Stable session id for this user, kind, and resume token.
+	 *
+	 * @param string $kind   plugin, theme, or media.
+	 * @param string $resume Client resume token.
+	 * @return string
+	 */
+	private static function session_id_for( $kind, $resume ) {
+		$resume = sanitize_text_field( (string) $resume );
+		if ( '' === $resume || strlen( $resume ) > 200 ) {
+			return '';
+		}
+		$kind = preg_replace( '/[^a-z]/', '', (string) $kind );
+		return 'nexura_' . md5( get_current_user_id() . '|' . $kind . '|' . $resume );
+	}
+
+	/**
+	 * Payload already produced for this file, so a retry does not create it again.
+	 *
+	 * @param string $kind plugin, theme, or media.
+	 * @return array|null
+	 */
+	private static function finished_payload( $kind ) {
+		$session_id = self::session_id_from_request( $kind );
+		if ( '' === $session_id ) {
+			return null;
+		}
+		$cached = get_transient( 'nexura_done_' . $session_id );
+		return is_array( $cached ) ? $cached : null;
+	}
+
+	/**
+	 * Remember a finished upload for a short retry window.
+	 *
+	 * @param string $kind    plugin, theme, or media.
+	 * @param array  $payload JSON payload.
+	 */
+	private static function remember_payload( $kind, $payload ) {
+		$session_id = self::session_id_from_request( $kind );
+		if ( '' !== $session_id ) {
+			set_transient( 'nexura_done_' . $session_id, $payload, 10 * MINUTE_IN_SECONDS );
+		}
+	}
+
+	/**
+	 * Cap for one assembled file.
+	 *
+	 * @return int
+	 */
+	private static function max_accepted_bytes() {
+		$limit = PHP_INT_MAX;
+		if ( class_exists( 'Nexura_Upload_Manager_Limits' ) ) {
+			$limit = (int) Nexura_Upload_Manager_Limits::get_enforced_per_file_limit();
+		}
+		if ( $limit <= 0 || PHP_INT_MAX === $limit ) {
+			$limit = wp_convert_hr_to_bytes( '10G' );
+		}
+		return $limit;
+	}
+
+	/**
+	 * Whether the merged file is a ZIP archive.
+	 *
+	 * @param string $path File path.
+	 * @return bool
+	 */
+	private static function is_zip_file( $path ) {
+		if ( ! is_readable( $path ) ) {
+			return false;
+		}
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		if ( function_exists( 'wp_zip_file_is_valid' ) ) {
+			return wp_zip_file_is_valid( $path );
+		}
+
+		$handle = fopen( $path, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		if ( ! $handle ) {
+			return false;
+		}
+		$magic = fread( $handle, 4 ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread
+		fclose( $handle ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		return in_array( $magic, array( "PK\x03\x04", "PK\x05\x06", "PK\x07\x08" ), true );
+	}
+
+	/**
+	 * Explain a purchase bundle that is a zip but is not an installable plugin or theme.
+	 *
+	 * Looks only at the zip listing. It does not extract the archive.
+	 *
+	 * @param string $path Merged ZIP path.
+	 * @param string $type plugin or theme.
+	 * @return string Empty when the package looks installable, or ZipArchive is unavailable.
+	 */
+	private static function package_structure_error( $path, $type ) {
+		if ( ! class_exists( 'ZipArchive' ) ) {
+			return '';
+		}
+
+		$zip = new ZipArchive();
+		if ( true !== $zip->open( $path ) ) {
+			return __( 'This file is not a valid zip archive.', 'nexura-upload-limits-manager' );
+		}
+
+		$has_plugin = false;
+		$has_theme  = false;
+		$checked    = min( (int) $zip->numFiles, 2000 );
+
+		for ( $i = 0; $i < $checked; $i++ ) {
+			$name = $zip->getNameIndex( $i );
+			if ( ! is_string( $name ) || '' === $name || false !== strpos( $name, '../' ) || '/' === substr( $name, -1 ) ) {
+				continue;
+			}
+
+			$depth = substr_count( trim( $name, '/' ), '/' );
+			if ( $depth > 1 ) {
+				continue;
+			}
+
+			$sample = $zip->getFromIndex( $i, 8192 );
+			if ( ! is_string( $sample ) ) {
+				continue;
+			}
+
+			if ( preg_match( '/\.php$/i', $name ) && preg_match( '/Plugin Name\s*:/i', $sample ) ) {
+				$has_plugin = true;
+			}
+			if ( preg_match( '#(^|/)style\.css$#i', $name ) && preg_match( '/Theme Name\s*:/i', $sample ) ) {
+				$has_theme = true;
+			}
+		}
+
+		$zip->close();
+
+		if ( 'plugin' === $type && ! $has_plugin ) {
+			return __( 'This zip does not contain a plugin. Upload only the plugin .zip. Do not upload the full purchase package that also contains documentation or extra folders.', 'nexura-upload-limits-manager' );
+		}
+		if ( 'theme' === $type && ! $has_theme ) {
+			return __( 'This zip does not contain a theme. Upload the theme .zip that includes style.css, not the documentation package.', 'nexura-upload-limits-manager' );
+		}
+
+		return '';
+	}
+
+	/**
+	 * Copy a merged ZIP into the media library the same way core's installer expects.
+	 *
+	 * @param string $path Merged ZIP path.
+	 * @param string $name Original file name.
+	 * @param string $type plugin or theme.
+	 * @return string|WP_Error Installer URL.
+	 */
+	private static function stage_package_for_installer( $path, $name, $type ) {
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+
+		$upload_dir = wp_upload_dir();
+		if ( ! empty( $upload_dir['error'] ) ) {
+			return new WP_Error( 'nexura_package', $upload_dir['error'] );
+		}
+
+		$filename = wp_unique_filename( $upload_dir['path'], $name );
+		$dest     = trailingslashit( $upload_dir['path'] ) . $filename;
+		$moved    = copy( $path, $dest ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_copy
+		if ( ! $moved ) {
+			return new WP_Error( 'nexura_package', __( 'Could not prepare the package for installation.', 'nexura-upload-limits-manager' ) );
+		}
+
+		$url        = trailingslashit( $upload_dir['url'] ) . $filename;
+		$attachment = array(
+			'post_title'     => sanitize_file_name( $name ),
+			'post_content'   => $url,
+			'post_mime_type' => 'application/zip',
+			'guid'           => $url,
+			'context'        => 'upgrader',
+			'post_status'    => 'private',
+		);
+		$id         = wp_insert_attachment( $attachment, $dest );
+		if ( ! $id || is_wp_error( $id ) ) {
+			wp_delete_file( $dest );
+			return new WP_Error( 'nexura_package', __( 'Could not prepare the package for installation.', 'nexura-upload-limits-manager' ) );
+		}
+
+		wp_schedule_single_event( time() + 2 * HOUR_IN_SECONDS, 'upgrader_scheduled_cleanup', array( $id ) );
+
+		$action = ( 'plugin' === $type ) ? 'upload-plugin' : 'upload-theme';
+		$nonce  = ( 'plugin' === $type ) ? 'plugin-upload' : 'theme-upload';
+
+		return add_query_arg(
+			array(
+				'action'    => $action,
+				'package'   => $id,
+				'_wpnonce'  => wp_create_nonce( $nonce ),
+			),
+			self_admin_url( 'update.php' )
+		);
+	}
+
+	/**
+	 * Turn a merged upload into a media attachment and return its REST payload.
+	 *
+	 * @param string $path   Merged file path.
+	 * @param string $name   Original file name.
+	 * @param array  $fields Sanitized parent, caption, description, title, and alt text.
+	 * @return array|WP_Error
+	 */
+	private static function create_media_attachment( $path, $name, $fields ) {
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		require_once ABSPATH . 'wp-admin/includes/media.php';
+		require_once ABSPATH . 'wp-admin/includes/image.php';
+
+		$check = wp_check_filetype_and_ext( $path, $name );
+		if ( empty( $check['ext'] ) || empty( $check['type'] ) ) {
+			return new WP_Error( 'nexura_media', __( 'Sorry, you are not allowed to upload this file type.', 'nexura-upload-limits-manager' ) );
+		}
+
+		$parent = isset( $fields['parent'] ) ? (int) $fields['parent'] : 0;
+		if ( $parent && ! current_user_can( 'edit_post', $parent ) ) {
+			$parent = 0;
+		}
+
+		$post_data = array();
+		$caption   = isset( $fields['caption'] ) ? (string) $fields['caption'] : '';
+		if ( '' !== $caption ) {
+			$post_data['post_excerpt'] = $caption;
+		}
+		$description = isset( $fields['description'] ) ? (string) $fields['description'] : '';
+		if ( '' !== $description ) {
+			$post_data['post_content'] = $description;
+		}
+
+		$title = isset( $fields['title'] ) ? (string) $fields['title'] : '';
+		if ( '' === $title ) {
+			$title = null;
+		}
+		if ( function_exists( 'wp_raise_memory_limit' ) ) {
+			wp_raise_memory_limit( 'image' );
+		}
+
+		$id    = media_handle_sideload(
+			array(
+				'name'     => $name,
+				'tmp_name' => $path,
+				'size'     => filesize( $path ),
+				'error'    => 0,
+			),
+			$parent,
+			$title,
+			$post_data
+		);
+
+		if ( is_wp_error( $id ) ) {
+			return $id;
+		}
+
+		$alt_text = isset( $fields['alt_text'] ) ? (string) $fields['alt_text'] : '';
+		if ( '' !== $alt_text ) {
+			update_post_meta( $id, '_wp_attachment_image_alt', $alt_text );
+		}
+
+		if ( ! class_exists( 'WP_REST_Attachments_Controller' ) ) {
+			require_once ABSPATH . 'wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php';
+		}
+
+		$controller = new WP_REST_Attachments_Controller( 'attachment' );
+		$request    = new WP_REST_Request( 'GET', '/wp/v2/media/' . $id );
+		$request->set_param( 'id', $id );
+		$request->set_param( 'context', 'edit' );
+		$response = $controller->get_item( $request );
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		return rest_get_server()->response_to_data( $response, false );
 	}
 }

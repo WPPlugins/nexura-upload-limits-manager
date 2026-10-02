@@ -80,7 +80,7 @@ class Nexura_Upload_Manager_Server_Status {
 		);
 
 		// Get Target Options
-		$target_upload = get_option( 'nexura_global_upload_limit', '40M' );
+		$target_upload = get_option( 'nexura_global_upload_limit', Nexura_Upload_Manager_Limits::DEFAULT_UPLOAD_LIMIT );
 		if ( $target_upload === 'Unlimited' ) {
 			$target_upload_bytes = PHP_INT_MAX;
 		} else {
@@ -246,23 +246,23 @@ class Nexura_Upload_Manager_Server_Status {
 		$current_post_str = ini_get( 'post_max_size' );
 		$current_post_bytes = wp_convert_hr_to_bytes( $current_post_str );
 		$target_post_bytes = $target_upload_bytes === PHP_INT_MAX ? PHP_INT_MAX : $target_upload_bytes * 1.25;
-		$post_status = ( $current_post_bytes >= $target_post_bytes || $current_post_bytes <= 0 ) ? 'ok' : 'error';
+		$post_status = ( $current_post_bytes >= $target_post_bytes || $current_post_bytes <= 0 ) ? 'ok' : 'warning';
 		
 		$status['post_max_size'] = array(
 			'title'   => 'Post Max Size',
 			'status'  => $post_status,
-			'message' => "Target: " . ( $target_post_bytes === PHP_INT_MAX ? 'Unlimited' : size_format( $target_post_bytes ) ) . " | Effective: {$current_post_str} " . ( $post_status === 'ok' ? '- ok' : '<br><small><strong style="color:#dc3232;">SERVER LIMIT BLOCKED</strong> (Hosting provider restriction)</small>' ),
+			'message' => "Target: " . ( $target_post_bytes === PHP_INT_MAX ? 'Unlimited' : size_format( $target_post_bytes ) ) . " | Effective: {$current_post_str} " . ( $post_status === 'ok' ? '- ok' : '<br><small>Host still reports this limit. Large uploads are sent in parts.</small>' ),
 		);
 
 		// Upload Max Filesize
 		$current_upload_str = ini_get( 'upload_max_filesize' );
 		$current_upload_bytes = wp_convert_hr_to_bytes( $current_upload_str );
-		$upload_status = ( $current_upload_bytes >= $target_upload_bytes || $current_upload_bytes <= 0 ) ? 'ok' : 'error';
+		$upload_status = ( $current_upload_bytes >= $target_upload_bytes || $current_upload_bytes <= 0 ) ? 'ok' : 'warning';
 		
 		$status['upload_max_filesize'] = array(
 			'title'   => 'Upload Max Filesize',
 			'status'  => $upload_status,
-			'message' => "Target: {$target_upload} | Effective: {$current_upload_str} " . ( $upload_status === 'ok' ? '- ok' : '<br><small><strong style="color:#dc3232;">SERVER LIMIT BLOCKED</strong> (Hosting provider restriction)</small>' ),
+			'message' => "Target: {$target_upload} | Effective: {$current_upload_str} " . ( $upload_status === 'ok' ? '- ok' : '<br><small>Host still reports this limit. Large uploads are sent in parts.</small>' ),
 		);
 
 		// Display Errors
