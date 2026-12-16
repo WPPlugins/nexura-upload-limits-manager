@@ -1,20 +1,25 @@
 === Nexura Upload Limits Manager – Increase Maximum Upload File Size ===
 Contributors: prokashsarker2026, nexurasecurity
-Tags: increase upload limit, max upload size, big file uploads, storage quota, upload filesize
+Tags: increase upload limit, max upload file size, upload limit, large file upload, increase file size limit
 Requires at least: 5.6
 Tested up to: 7.2
-Stable tag: 1.0.8
+Stable tag: 1.0.9
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Raise upload size, memory, and time limits. Large files still upload when the host limit is 2 MB.
+Increase the maximum upload file size, memory and execution time. Chunked uploads let large files through even when the host upload limit is 2 MB.
 
 == Description ==
 
-**Nexura Upload Limits Manager** raises the maximum upload file size and lets you set PHP memory, execution time, and storage quotas for roles and individual users.
+**Nexura Upload Limits Manager** lets you increase the maximum upload file size in WordPress, raise the PHP memory limit and max execution time, and set an upload limit and storage quota for each user role or individual user.
 
-Use it when uploads fail with "upload_max_filesize exceeded" or "Allowed memory size exhausted", or when you need to upload large media on shared hosting.
+Use it when the Media Library shows a low "Maximum upload file size", or when uploads fail with errors like these:
+
+* "The uploaded file exceeds the upload_max_filesize directive in php.ini."
+* "The link you followed has expired." (post_max_size reached while uploading a theme or plugin)
+* "413 Request Entity Too Large" from Nginx or a CDN
+* "Allowed memory size exhausted" while WordPress processes a large image
 
 The chunked upload engine splits a large file into smaller pieces and sends them one at a time. That works around per-request limits such as `upload_max_filesize` and `post_max_size`, within your host's disk space and timeout.
 
@@ -29,7 +34,7 @@ The chunked upload engine splits a large file into smaller pieces and sends them
 * **Increase PHP Limits in One Click:** Need to fix a quick timeout error? Easily extend your `memory_limit` and `max_execution_time` directly from the admin dashboard.
 * **Role & Individual Storage Quotas:** Set absolute disk space limits (e.g., 500MB max storage) or single-file upload limits for specific user roles (Authors, Editors) or even custom individual users.
 * **Concurrent Quota Protection:** Quota checks account for uploads that are still in progress, so overlapping uploads cannot skip a storage limit.
-* **Media Storage Analytics:** A donut chart of Media Library storage, grouped as JPG, PNG, PDF, ZIP, SVG, and Others.
+* **Media Storage Analytics:** A donut chart of Media Library storage, grouped as JPG, PNG, WebP, AVIF, GIF, PDF, ZIP, SVG, video, audio, and others.
 * **Smart Garbage Collection:** Automatic background cleanup of abandoned, failed, or expired upload sessions, keeping your server storage clean and optimized.
 * **Admin-Only Scripts:** Settings and the chunk uploader load in wp-admin. The plugin does not add scripts or styles to the public site, and it does not send upload data to an external service.
 
@@ -69,8 +74,14 @@ This plugin does **not** collect, store, or transmit personal data to an externa
 
 == Frequently Asked Questions ==
 
+= How do I increase the maximum upload file size in WordPress? =
+Install and activate the plugin, open **Upload Manager → Global Limit**, pick a size such as 512 MB or 2 GB, and save. The Media Library then shows the new maximum upload file size. Files larger than your host's PHP limit are sent in chunks, so you do not have to edit php.ini.
+
+= Does it work with the block editor, theme and plugin uploads? =
+Yes. Media Library, block editor (Gutenberg), theme ZIP, and plugin ZIP uploads all use the chunked uploader. It supports the browser-side image processing added in WordPress 7.1 and 7.2.
+
 = How does the Chunked Upload engine work? =
-When a file is larger than the chunk size, Nexura splits it before upload. Each chunk is at most 5 MB, and smaller when that would exceed the server's post limit. The chunks are sent one by one. After the last chunk arrives, Nexura merges them into the original file and hands that file to WordPress.
+When a file is larger than the chunk size, Nexura splits it in the browser before upload. Each chunk is at most 512 KB, and smaller when the server's post limit is lower, so it also fits under a 1 MB Nginx or CDN body limit. The chunks are sent one by one. After the last chunk arrives, Nexura merges them into the original file and hands that file to WordPress.
 
 = Can I upload a massive video file on cheap shared hosting? =
 Chunking keeps each request small, so a low `upload_max_filesize` does not have to block the whole file. The upload can still fail if the host limits disk space, request time, or the web server body size (for example Nginx `client_max_body_size`).
@@ -96,6 +107,15 @@ The public site does not load this plugin's scripts or styles. Chunk uploads and
 
 == Changelog ==
 
+= 1.0.9 =
+* Fix: Large images uploaded from the block editor, and from the Media Library in WordPress 7.2, no longer get their thumbnail sizes made twice. The plugin now respects WordPress's browser-side image processing (generate_sub_sizes / convert_format).
+* Fix: Only the media create request is split into parts. The /sideload, /finalize and /edit requests used by WordPress 7.1+ go straight to WordPress.
+* Fix: Storage usage now counts every thumbnail size, including the sizes WordPress 7.1+ adds after upload.
+* Fix: Stuck chunk locks and expired upload sessions are detected correctly when the database time zone is not UTC.
+* Fix: The plugin no longer lowers memory_limit or max_execution_time when the server already allows more.
+* Fix: System Status reads RAM on Windows servers where wmic has been removed. It uses PowerShell (CIM) and falls back to wmic.
+* Uninstall also removes the plugin's temporary upload transients.
+
 = 1.0.8 =
 * Compatibility: Tested up to WordPress 7.2 and updated admin JavaScript for jQuery 4 readiness.
 
@@ -103,56 +123,9 @@ The public site does not load this plugin's scripts or styles. Chunk uploads and
 * Fix: Media Library uploads of JPG and PNG no longer fail with "Sorry, you are not allowed to upload this file type." Chunks are assembled before WordPress checks the file.
 * Fix: Plugin, theme, and block-editor uploads no longer fail with "This part is too large for the server" after the first part. WordPress was sending the chunk size as text, so later parts contained the rest of the file.
 
-= 1.0.6 =
-* Images, videos, and other media still upload when the host PHP limit stays at 2 MB, including uploads from the block editor.
-* Theme and plugin ZIP installs are sent in small parts, then handed to the normal WordPress installer.
-* The default per-file limit is 512 MB until you save a different one, so chunking is not capped by the host's 2 MB limit.
-* Each upload part stays at or below 512 KB, so a 1 MB Nginx or CDN body limit does not reject the file before PHP sees it.
-* A theme or plugin package that is only documentation, not an installable zip, is rejected with a clear message.
-* Image processing asks WordPress for the plugin memory limit through the core image_memory_limit filter.
-* Storage Usage Analysis shows the real total in MB or GB, and lists WebP, AVIF, GIF, video, and audio separately.
-* Role upload limits are checked again on the server, and Default shows the current global limit.
-* Plugin Check nonce, input, and short-description warnings are cleared.
+Older versions are listed in changelog.txt.
 
-= 1.0.5 =
-* Fix: Storage quotas now apply to normal Media Library uploads, not only chunked uploads.
-* Fix: Activation now creates tables and schedules cleanup and disk-alert cron events.
-* Fix: Chunked uploads send the file size to the server even when the media scripts load late, and the chunk size stays under post_max_size.
-* Fix: A failed merge no longer sticks the upload in processing or holds the reserved quota.
-* Fix: An Unlimited role is no longer overridden by another role's numeric quota. The dashboard shows custom user quotas.
-* Fix: Recalculate Storage refreshes sizes without zeroing quotas first.
-* Fix: Chunk files are stored outside the web root when the system temp directory is writable, and leftover temp folders are actually deleted.
-* Fix: Uninstall removes the options this plugin saves.
+== Upgrade Notice ==
 
-= 1.0.4 =
-* Fix: Addressed an edge-case fatal error related to improper `.htaccess` configuration values when selecting "Unlimited" upload size.
-* Fix: Resolved a "headers already sent" PHP warning triggered under specific server conditions during background storage calculations.
-* Enhancement: Hardened UI logic for safer limits modifications.
-
-= 1.0.3 =
-* Feature: Introduced the Smart Chunked Upload Engine. Helps work around per-request server upload limits by securely splitting and merging large files.
-* Feature: Implemented True Deterministic Upload Resume and Network Retry mechanics (resume instantly even after page reloads).
-* Feature: Added Database-level duplicate chunk protection (`nexura_upload_chunks`) to mathematically prevent concurrent chunk race conditions.
-* Feature: Added Concurrent Quota Protection to prevent malicious users from bypassing their storage limits during multi-file uploads.
-* Feature: Implemented comprehensive Garbage Collection to automatically clean up orphaned or failed temporary chunk sessions.
-* Feature: Added Individual User Storage Quotas to set custom limits for specific users, overriding role-based limits.
-* Feature: Added Smart 85% Warning Alerts with automatic reset logic when users free up disk space.
-* Enhancement: Completely refactored plugin architecture for Enterprise-grade security and WordPress.org guideline compliance.
-* Fix: Resolved multiple PHPCS (WordPress Coding Standards) warnings, UI alignment issues, and database upgrade path bugs.
-
-= 1.0.2 =
-* Fix: Prevented 500 Internal Server Error when writing to `.htaccess` on non-Apache PHP handlers.
-* Fix: Role-based upload limits now properly apply the maximum allowed limit for users with multiple roles.
-* Enhancement: Added admin notices to gracefully handle and warn users when `.htaccess` or `.user.ini` lacks write permissions.
-* Enhancement: Refactored bulk media sync queries in Activity Logger.
-
-= 1.0.1 =
-* Expanded SEO metadata, tags, and description for improved WordPress.org discoverability.
-* Enriched FAQ section with hosting-specific guidance and GDPR compliance notes.
-* Rebranded plugin name and slug for WordPress.org repository compliance.
-
-= 1.0.0 =
-* Initial stable release.
-* Global upload size control, PHP memory limit override, and execution time management.
-* Role-based upload limit assignments.
-* Real-time media storage analytics dashboard with visual chart breakdown.
+= 1.0.9 =
+WordPress 7.2 media upload fixes, correct storage usage, and safer PHP limits. Recommended for all users.

@@ -57,6 +57,9 @@ foreach ( $nexura_options as $nexura_option ) {
 $wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient_nexura_storage_stats%'" );
 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 $wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '_transient_timeout_nexura_storage_stats%'" );
+// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE '\\_transient\\_nexura\\_done\\_%' OR option_name LIKE '\\_transient\\_timeout\\_nexura\\_done\\_%'" );
+delete_transient( 'nexura_windows_ram' );
 
 // 4. Delete User Meta (Custom Storage Quotas & Alert Flags)
 delete_metadata( 'user', 0, 'nexura_custom_storage_quota', '', true );

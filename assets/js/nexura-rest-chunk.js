@@ -18,7 +18,12 @@
 			return false;
 		}
 		var path = String(options.path || options.url || '');
-		if (path.indexOf('/wp/v2/media') === -1 || path.indexOf('/sideload') !== -1) {
+		// Only the create request (POST /wp/v2/media). WordPress 7.1+ also posts to
+		// /wp/v2/media/{id}/sideload, /finalize and /edit, which must reach core.
+		try {
+			path = decodeURIComponent(path);
+		} catch (e) {}
+		if (!/\/wp\/v2\/media\/?(\?|&|$)/.test(path)) {
 			return false;
 		}
 		var file = options.body.get('file');

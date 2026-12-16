@@ -3,7 +3,7 @@
  * Plugin Name:       Nexura Upload Limits Manager – Increase Maximum Upload File Size
  * Plugin URI:        https://wordpress.org/plugins/nexura-upload-limits-manager
  * Description:       Increase maximum upload file size, PHP memory, and execution time. Large images, videos, files, themes, and plugins upload in parts when the host limit is 2 MB.
- * Version:           1.0.8
+ * Version:           1.0.9
  * Author:            Nexura Security
  * Author URI:        https://nexurasecurity.com/
  * License:           GPLv2 or later
@@ -12,7 +12,6 @@
  * Domain Path:       /languages
  * Requires at least: 5.6
  * Requires PHP:      7.4
- * Tested up to:      7.2
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -20,7 +19,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define Plugin Constants
-define( 'NEXURA_UPLOAD_MANAGER_VERSION', '1.0.8' );
+define( 'NEXURA_UPLOAD_MANAGER_VERSION', '1.0.9' );
 define( 'NEXURA_UPLOAD_MANAGER_FILE', __FILE__ );
 define( 'NEXURA_UPLOAD_MANAGER_DIR', plugin_dir_path( __FILE__ ) );
 define( 'NEXURA_UPLOAD_MANAGER_URL', plugin_dir_url( __FILE__ ) );
@@ -71,7 +70,6 @@ class Nexura_Upload_Manager {
 	 * Hook into actions and filters.
 	 */
 	private function init_hooks() {
-		add_action( 'init', array( $this, 'load_textdomain' ) );
 		add_action( 'nexura_daily_disk_check', array( 'Nexura_Upload_Manager_Limits', 'check_disk_space' ) );
 		// Run DB migration check directly since we are already inside plugins_loaded.
 		$this->maybe_upgrade();
@@ -80,17 +78,6 @@ class Nexura_Upload_Manager {
 
 		// Initialize Large File Chunking Engine.
 		Nexura_Chunked_Upload::init();
-	}
-
-	/**
-	 * Load plugin textdomain for translations.
-	 */
-	public function load_textdomain() {
-		load_plugin_textdomain(
-			'nexura-upload-limits-manager',
-			false,
-			dirname( plugin_basename( NEXURA_UPLOAD_MANAGER_FILE ) ) . '/languages'
-		);
 	}
 
 	/**

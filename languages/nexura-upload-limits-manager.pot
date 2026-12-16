@@ -2,7 +2,7 @@
 # This file is distributed under the GPLv2 or later.
 msgid ""
 msgstr ""
-"Project-Id-Version: Nexura Upload Limits Manager 1.0.8\n"
+"Project-Id-Version: Nexura Upload Limits Manager 1.0.9\n"
 "Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/nexura-upload-limits-manager\n"
 "POT-Creation-Date: 2026-11-26 18:11+0000\n"
 "MIME-Version: 1.0\n"

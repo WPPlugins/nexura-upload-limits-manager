@@ -123,23 +123,14 @@ class Nexura_Upload_Manager_Server_Status {
 		$disabled = array_map( 'trim', $disabled );
 		if ( function_exists('exec') && ! in_array( 'exec', $disabled, true ) ) {
 			if ( strtoupper( substr( PHP_OS, 0, 3 ) ) === 'WIN' ) {
-				exec('wmic OS get FreePhysicalMemory,TotalVisibleMemorySize /Value', $output);
-				if ( ! empty($output) ) {
-					$free = 0; $total = 0;
-					foreach ($output as $line) {
-						if (strpos($line, 'FreePhysicalMemory=') !== false) {
-							$free = (int) str_replace('FreePhysicalMemory=', '', $line) * 1024;
-						}
-						if (strpos($line, 'TotalVisibleMemorySize=') !== false) {
-							$total = (int) str_replace('TotalVisibleMemorySize=', '', $line) * 1024;
-						}
-					}
-					if ($total > 0) {
-						$ram_used = $total - $free;
-						$ram_total = $total;
-						$percent = round(($ram_used / $total) * 100, 2);
-						$system_ram_msg = size_format($ram_used) . ' used of ' . size_format($total) . ' (' . $percent . '%)';
-					}
+				$win_ram = self::get_windows_ram();
+				if ( $win_ram['total'] > 0 ) {
+					$total     = $win_ram['total'];
+					$free      = $win_ram['free'];
+					$ram_used  = $total - $free;
+					$ram_total = $total;
+					$percent   = round( ( $ram_used / $total ) * 100, 2 );
+					$system_ram_msg = size_format( $ram_used ) . ' used of ' . size_format( $total ) . ' (' . $percent . '%)';
 				}
 			} else {
 				if ( is_readable( '/proc/meminfo' ) ) {
@@ -330,5 +321,53 @@ class Nexura_Upload_Manager_Server_Status {
 		);
 
 		return $status;
+	}
+
+	/**
+	 * Physical RAM on a Windows host, in bytes.
+	 *
+	 * wmic is removed from current Windows 11 and Windows Server builds, so ask
+	 * PowerShell (CIM) first and keep wmic only as a fallback for old servers.
+	 * The result is cached for five minutes because starting PowerShell is slow.
+	 *
+	 * @return array{total:int,free:int}
+	 */
+	private static function get_windows_ram() {
+		$cached = get_transient( 'nexura_windows_ram' );
+		if ( is_array( $cached ) && isset( $cached['total'], $cached['free'] ) ) {
+			return $cached;
+		}
+
+		$total = 0;
+		$free  = 0;
+
+		$commands = array(
+			'powershell -NoProfile -NonInteractive -Command "$o = Get-CimInstance Win32_OperatingSystem; \'TotalVisibleMemorySize=\' + $o.TotalVisibleMemorySize; \'FreePhysicalMemory=\' + $o.FreePhysicalMemory" 2>NUL',
+			'wmic OS get FreePhysicalMemory,TotalVisibleMemorySize /Value 2>NUL',
+		);
+
+		foreach ( $commands as $command ) {
+			$output = array();
+			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.system_calls_exec -- Fixed command, no user input. Reads RAM for the status screen.
+			@exec( $command, $output );
+			foreach ( (array) $output as $line ) {
+				if ( preg_match( '/TotalVisibleMemorySize=(\d+)/', $line, $m ) ) {
+					$total = (int) $m[1] * 1024;
+				}
+				if ( preg_match( '/FreePhysicalMemory=(\d+)/', $line, $m ) ) {
+					$free = (int) $m[1] * 1024;
+				}
+			}
+			if ( $total > 0 ) {
+				break;
+			}
+		}
+
+		$result = array(
+			'total' => $total,
+			'free'  => min( $free, $total ),
+		);
+		set_transient( 'nexura_windows_ram', $result, 5 * MINUTE_IN_SECONDS );
+		return $result;
 	}
 }

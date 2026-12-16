@@ -12,6 +12,10 @@ class Nexura_Upload_Activity_Logger {
 	public static function init() {
 		add_action( 'add_attachment', array( __CLASS__, 'log_upload' ) );
 		add_filter( 'wp_generate_attachment_metadata', array( __CLASS__, 'log_upload_footprint' ), 10, 2 );
+		// Recount once the metadata is saved. The filter above runs before the sizes are stored,
+		// and WordPress 7.1+ adds browser-made sub-sizes later through /wp/v2/media/{id}/finalize.
+		add_action( 'added_post_meta', array( __CLASS__, 'refresh_footprint_on_meta' ), 10, 3 );
+		add_action( 'updated_post_meta', array( __CLASS__, 'refresh_footprint_on_meta' ), 10, 3 );
 		add_action( 'delete_attachment', array( __CLASS__, 'remove_log' ) );
 		// Clear storage stats cache when media changes.
 		add_action( 'add_attachment', array( __CLASS__, 'clear_stats_cache' ) );
@@ -158,6 +162,20 @@ class Nexura_Upload_Activity_Logger {
 		}
 		
 		return $metadata;
+	}
+
+	/**
+	 * Recount an attachment's disk usage after its metadata is saved.
+	 *
+	 * @param int    $meta_id    Meta ID.
+	 * @param int    $object_id  Post ID.
+	 * @param string $meta_key   Meta key.
+	 */
+	public static function refresh_footprint_on_meta( $meta_id, $object_id, $meta_key ) {
+		if ( '_wp_attachment_metadata' !== $meta_key ) {
+			return;
+		}
+		self::log_upload_footprint( array(), (int) $object_id );
 	}
 
 	/**

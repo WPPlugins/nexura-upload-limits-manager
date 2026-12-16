@@ -69,19 +69,32 @@ class Nexura_Upload_Manager_Limits {
 			$exec_time = 30;
 		}
 
-		if ( function_exists( 'set_time_limit' ) ) {
+		// Only ever raise a limit. A host that already allows more (or 0 = no limit) keeps it.
+		$current_exec = (int) ini_get( 'max_execution_time' );
+		$raise_exec   = ( 0 !== $current_exec && $current_exec < $exec_time );
+
+		if ( $raise_exec && function_exists( 'set_time_limit' ) ) {
 			// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Extends this admin request so a large upload can finish.
 			@set_time_limit( $exec_time );
 		}
 
 		if ( function_exists( 'ini_set' ) ) {
-			// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Same request-time extension as set_time_limit().
-			@ini_set( 'max_execution_time', (string) $exec_time );
-			// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Lets a slow upload body finish arriving.
-			@ini_set( 'max_input_time', (string) $exec_time );
+			if ( $raise_exec ) {
+				// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Same request-time extension as set_time_limit().
+				@ini_set( 'max_execution_time', (string) $exec_time );
+			}
+			$current_input = (int) ini_get( 'max_input_time' );
+			if ( $current_input > 0 && $current_input < $exec_time ) {
+				// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Lets a slow upload body finish arriving.
+				@ini_set( 'max_input_time', (string) $exec_time );
+			}
 			if ( is_string( $memory_limit ) && '' !== $memory_limit ) {
-				// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Raises memory for image processing when the host allows it.
-				@ini_set( 'memory_limit', $memory_limit );
+				$current_memory = wp_convert_hr_to_bytes( (string) ini_get( 'memory_limit' ) );
+				$wanted_memory  = ( '-1' === $memory_limit ) ? -1 : wp_convert_hr_to_bytes( $memory_limit );
+				if ( -1 !== $current_memory && $current_memory > 0 && ( -1 === $wanted_memory || $wanted_memory > $current_memory ) ) {
+					// phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- Raises memory for image processing when the host allows it.
+					@ini_set( 'memory_limit', $memory_limit );
+				}
 			}
 		}
 	}

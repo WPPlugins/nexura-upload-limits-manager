@@ -399,12 +399,13 @@ class Nexura_Chunked_Upload {
 			// 1. A concurrent request is actively saving it right now.
 			// 2. A previous request crashed while saving, leaving a stale lock.
 			
-			// Fetch the lock to check how old it is.
+			// Fetch the lock age from MySQL itself. created_at uses the database clock,
+			// which is often not UTC, so comparing it with PHP time() was wrong.
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-			$lock = $wpdb->get_row( $wpdb->prepare( "SELECT created_at FROM {$chunks_table} WHERE session_id = %s AND chunk_index = %d", $session_id, $chunk ) );
-			
+			$lock = $wpdb->get_row( $wpdb->prepare( "SELECT TIMESTAMPDIFF(SECOND, created_at, NOW()) AS age FROM {$chunks_table} WHERE session_id = %s AND chunk_index = %d", $session_id, $chunk ) );
+
 			// If lock is older than 15 minutes, it's definitely a stale crash lock.
-			if ( $lock && ( time() - strtotime( $lock->created_at ) > 900 ) ) {
+			if ( $lock && null !== $lock->age && (int) $lock->age > 900 ) {
 				// Delete the stale lock
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 				$wpdb->delete( $chunks_table, array( 'session_id' => $session_id, 'chunk_index' => $chunk ), array( '%s', '%d' ) );
@@ -555,12 +556,15 @@ class Nexura_Chunked_Upload {
 	 * "Sorry, you are not allowed to upload this file type." error.
 	 */
 	public static function intercept_media_library_chunk() {
-		if ( ! isset( $_REQUEST['action'] ) || 'upload-attachment' !== $_REQUEST['action'] ) {
+		// Routing only: intercept_chunk() verifies the media-form nonce and the upload_files capability before using any value.
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended, WordPress.Security.NonceVerification.Missing
+		if ( ! isset( $_REQUEST['action'] ) || 'upload-attachment' !== sanitize_key( wp_unslash( $_REQUEST['action'] ) ) ) {
 			return;
 		}
 		if ( ! isset( $_POST['chunk'], $_POST['chunks'], $_POST['name'], $_FILES['async-upload'] ) ) {
 			return;
 		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended, WordPress.Security.NonceVerification.Missing
 
 		self::intercept_chunk();
 	}
@@ -578,9 +582,11 @@ class Nexura_Chunked_Upload {
 		require_once ABSPATH . 'wp-admin/includes/media.php';
 		require_once ABSPATH . 'wp-admin/includes/image.php';
 
+		// The caller, intercept_chunk(), already verified the media-form nonce and upload_files.
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended
 		$post_id = 0;
-		if ( isset( $_REQUEST['post_id'] ) && '' !== (string) $_REQUEST['post_id'] ) {
-			$post_id = (int) $_REQUEST['post_id'];
+		if ( isset( $_REQUEST['post_id'] ) && '' !== (string) absint( wp_unslash( $_REQUEST['post_id'] ) ) ) {
+			$post_id = absint( wp_unslash( $_REQUEST['post_id'] ) );
 			if ( $post_id && ! current_user_can( 'edit_post', $post_id ) ) {
 				self::send_media_upload_error( __( 'Sorry, you are not allowed to attach files to this post.', 'nexura-upload-limits-manager' ), $name, $session_id, $session_dir );
 			}
@@ -589,10 +595,14 @@ class Nexura_Chunked_Upload {
 		$post_data = array();
 		if ( ! empty( $_REQUEST['post_data'] ) ) {
 			require_once ABSPATH . 'wp-admin/includes/post.php';
+			// Same as core's wp_ajax_upload_attachment(): _wp_get_allowed_postdata() keeps only allowed
+			// keys, and wp_insert_post() sanitizes and unslashes them, so unslashing here would do it twice.
+			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.MissingUnslash, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 			$post_data = _wp_get_allowed_postdata( _wp_translate_postdata( false, (array) $_REQUEST['post_data'] ) );
-			if ( is_wp_error( $post_data ) ) {
-				self::send_media_upload_error( $post_data->get_error_message(), $name, $session_id, $session_dir );
-			}
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( is_wp_error( $post_data ) ) {
+			self::send_media_upload_error( $post_data->get_error_message(), $name, $session_id, $session_dir );
 		}
 
 		if ( isset( $post_data['context'] ) && in_array( $post_data['context'], array( 'custom-header', 'custom-background' ), true ) ) {
@@ -672,8 +682,9 @@ class Nexura_Chunked_Upload {
 		$sessions_table = $wpdb->prefix . 'nexura_upload_sessions';
 		$temp_dir       = self::get_temp_base_dir();
 
+		// expires_at is written with gmdate(), so compare it with UTC, not the database time zone.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$expired_sessions = $wpdb->get_results( "SELECT session_id FROM {$sessions_table} WHERE expires_at < NOW()" );
+		$expired_sessions = $wpdb->get_results( $wpdb->prepare( "SELECT session_id FROM {$sessions_table} WHERE expires_at < %s", gmdate( 'Y-m-d H:i:s' ) ) );
 
 		if ( $expired_sessions ) {
 			foreach ( $expired_sessions as $session ) {
@@ -975,15 +986,22 @@ class Nexura_Chunked_Upload {
 		$title = ( isset( $_POST['title'] ) && is_string( $_POST['title'] ) ) ? sanitize_text_field( wp_unslash( $_POST['title'] ) ) : '';
 		$alt_text = ( isset( $_POST['alt_text'] ) && is_string( $_POST['alt_text'] ) ) ? sanitize_text_field( wp_unslash( $_POST['alt_text'] ) ) : '';
 
+		// WordPress 7.1+ client-side media processing posts generate_sub_sizes=false and
+		// then sideloads each sub-size itself. Mirror core so sizes are not made twice.
+		$generate_sub_sizes = ! ( isset( $_POST['generate_sub_sizes'] ) && self::is_false_flag( sanitize_text_field( wp_unslash( $_POST['generate_sub_sizes'] ) ) ) );
+		$convert_format     = ! ( isset( $_POST['convert_format'] ) && self::is_false_flag( sanitize_text_field( wp_unslash( $_POST['convert_format'] ) ) ) );
+
 		$attachment = self::create_media_attachment(
 			$result['path'],
 			$name,
 			array(
-				'parent'      => $parent,
-				'caption'     => $caption,
-				'description' => $description,
-				'title'       => $title,
-				'alt_text'    => $alt_text,
+				'parent'             => $parent,
+				'caption'            => $caption,
+				'description'        => $description,
+				'title'              => $title,
+				'alt_text'           => $alt_text,
+				'generate_sub_sizes' => $generate_sub_sizes,
+				'convert_format'     => $convert_format,
 			)
 		);
 		self::delete_dir( $result['dir'] );
@@ -994,6 +1012,16 @@ class Nexura_Chunked_Upload {
 		$payload = array( 'attachment' => $attachment );
 		self::remember_payload( 'media', $payload );
 		wp_send_json_success( $payload );
+	}
+
+	/**
+	 * Whether a posted form value means false, as FormData sends booleans as strings.
+	 *
+	 * @param string $value Posted value.
+	 * @return bool
+	 */
+	private static function is_false_flag( $value ) {
+		return in_array( strtolower( trim( (string) $value ) ), array( 'false', '0', 'no', 'off' ), true );
 	}
 
 	/**
@@ -1460,6 +1488,20 @@ class Nexura_Chunked_Upload {
 			wp_raise_memory_limit( 'image' );
 		}
 
+		// Same filters core's REST controller adds when the browser makes the sub-sizes.
+		$client_side = function_exists( 'wp_is_client_side_media_processing_enabled' ) && wp_is_client_side_media_processing_enabled();
+		$skip_sizes  = $client_side && isset( $fields['generate_sub_sizes'] ) && false === $fields['generate_sub_sizes'];
+		$keep_format = $client_side && isset( $fields['convert_format'] ) && false === $fields['convert_format'];
+		if ( $skip_sizes ) {
+			add_filter( 'intermediate_image_sizes_advanced', '__return_empty_array', 100 );
+			add_filter( 'fallback_intermediate_image_sizes', '__return_empty_array', 100 );
+			add_filter( 'wp_image_maybe_exif_rotate', '__return_false', 100 );
+			add_filter( 'big_image_size_threshold', '__return_false', 100 );
+		}
+		if ( $keep_format ) {
+			add_filter( 'image_editor_output_format', '__return_empty_array', 100 );
+		}
+
 		$id    = media_handle_sideload(
 			array(
 				'name'     => $name,
@@ -1471,6 +1513,16 @@ class Nexura_Chunked_Upload {
 			$title,
 			$post_data
 		);
+
+		if ( $skip_sizes ) {
+			remove_filter( 'intermediate_image_sizes_advanced', '__return_empty_array', 100 );
+			remove_filter( 'fallback_intermediate_image_sizes', '__return_empty_array', 100 );
+			remove_filter( 'wp_image_maybe_exif_rotate', '__return_false', 100 );
+			remove_filter( 'big_image_size_threshold', '__return_false', 100 );
+		}
+		if ( $keep_format ) {
+			remove_filter( 'image_editor_output_format', '__return_empty_array', 100 );
+		}
 
 		if ( is_wp_error( $id ) ) {
 			return $id;
